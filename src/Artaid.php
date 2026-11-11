@@ -2,6 +2,7 @@
 
 namespace Artaskynet\Id;
 
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpKernel\Exception\HttpException;
@@ -13,26 +14,32 @@ class Artaid extends Controller {
 
 	private function AuthLogin () {
 		if (!$this->user) return;
+		
+		$user_model = config('auth.providers.users.model');
+		
+		$user = $user_model::unguarded(function () use ($user_model) {
+			return $user_model::updateOrCreate(
+				[
+					'id' => $this->user['id'],
+					'email' => $this->user['email'],
+				],
+				[
+					'name' => $this->user['name'],
+					'surname' => $this->user['surname'],
+					'patronymic' => $this->user['patronymic'],
+					'admin' => $this->user['admin'],
+					'phone' => $this->user['phone'],
+				]
+			);
+		});
 
-		$user = User::find($this->user['id']);
-		$user = $user ? $user : new User;
+		if ($user->wasRecentlyCreated) {
+			$user->fireRegistredEvent();
+		} else {
+			$user->fireAuthorizedEvent();
+		}
 
-		$user->id = $this->user['id'];
-		$user->name = $this->user['name'];
-		$user->surname = $this->user['surname'];
-		$user->patronymic = $this->user['patronymic'];
-		$user->email = $this->user['email'];
-		$user->admin = $this->user['admin'];
-		$user->phone = $this->user['phone'];
-
-		$user->save();
-
-		session([
-			'guestId' => session()->getId()
-		]);
-
-		auth()->loginUsingId($user->id);
-		$user->tokens()->delete();
+		Auth::loginUsingId($user->id);
 
 		$token = $user->createToken('web');
 
@@ -49,6 +56,6 @@ class Artaid extends Controller {
 				'token' => $this->token
 			];
 		}
-		throw new HttpException(500, "Error authorization");
+		throw new HttpException(403, "Error authorization");
 	}
 }
