@@ -1,0 +1,259 @@
+# artaskynet/id
+
+Sign-in through [ARTA SKYnet ID](https://id.artasky.net) for Laravel applications.
+
+The package:
+
+- registers a `POST /auth` route that exchanges a one-time code from ARTA SKYnet ID for the user's data;
+- creates or updates the local copy of the user and logs them in (session + Sanctum token);
+- links local users to ID accounts through its own `artaid_accounts` table, leaving `users` untouched;
+- sends changes to editable fields (name, phone, …) back to ID through a queued job.
+
+## Requirements
+
+- PHP 8.1+
+- Laravel 9–12
+- Laravel Sanctum
+- A site registered in ARTA SKYnet ID (you need its **site ID** and **service key**)
+
+## Installation
+
+```bash
+composer require artaskynet/id
+```
+
+The service provider is discovered automatically.
+
+Run the migrations that create the `artaid_accounts` table (and add its `avatar` column after an update):
+
+```bash
+php artisan migrate
+```
+
+## Configuration
+
+Add the site credentials to `.env`:
+
+```dotenv
+ARTAID_URL=https://id.artasky.net
+ARTAID_SITE_ID=your-site-uuid
+ARTAID_SERVICE_KEY=sk_...
+```
+
+| Variable             | Default                  | Description                                                              |
+|----------------------|--------------------------|--------------------------------------------------------------------------|
+| `ARTAID_URL`         | `https://id.artasky.net` | ARTA SKYnet ID base URL.                                                 |
+| `ARTAID_SITE_ID`     | —                        | Site UUID from the site card in ID. Pass it to the frontend widget.      |
+| `ARTAID_SERVICE_KEY` | —                        | Site service key (`sk_…`). **Server-side only**, never expose it.        |
+| `ARTAID_ROUTE`       | `/auth`                  | Route the frontend posts the code to.                                    |
+| `ARTAID_PUSH`        | `true`                   | Send local changes to editable fields back to ID.                        |
+
+The service key is shown once when the site is added in ID. Issue a new one from the site card
+("Issue new key") or with `php artisan sites:key {site}` on the ID server.
+
+### Publishing the config
+
+To change field mapping, middleware or other options, publish the config file:
+
+```bash
+php artisan vendor:publish --tag=artaid-config
+```
+
+This creates `config/artaid.php`. Options:
+
+- `route`, `middleware` — path and middleware of the sign-in route.
+- `attributes` — map of ID field => local `users` column. These columns are overwritten on every sign-in:
+  ID owns the account, the local row only mirrors it.
+
+  ```php
+  'attributes' => [
+      'email'       => 'email',
+      'name'        => 'name',
+      'last_name'   => 'surname',
+      'middle_name' => 'patronymic',
+      'phone'       => 'phone',
+      'is_admin'    => 'admin',
+  ],
+  ```
+
+  Every mapped column must exist in your `users` table. Remove the entries you don't need.
+- `editable` — ID fields the site may change itself. Email, password and roles can only be changed in ID.
+- `push` — enable or disable sending changes back to ID.
+- `timeout` — HTTP timeout for requests to ID, in seconds.
+
+### Publishing the migration
+
+The migration runs from the package automatically. To customise it, publish it into your app:
+
+```bash
+php artisan vendor:publish --tag=artaid-migrations
+```
+
+To publish both the config and the migration at once:
+
+```bash
+php artisan vendor:publish --tag=artaid
+```
+
+## Setting up the User model
+
+Add the `hasArtaId` trait to the model set in `auth.providers.users.model`:
+
+```php
+use Artaskynet\Id\hasArtaId;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+class User extends Authenticatable
+{
+    use hasArtaId;
+}
+```
+
+The trait already includes `HasFactory`, `Notifiable` and Sanctum's `HasApiTokens`; remove them from your
+model's own `use` list to avoid conflicts.
+
+The package sets attributes directly, so the mapped columns don't need to be in `$fillable`.
+
+## Sign-in flow
+
+The package does not depend on any frontend stack: it works with Blade, Livewire, Inertia, a separate SPA
+(React, Vue, …) or a mobile app. The frontend only needs two values and one HTTP request.
+
+1. The frontend opens the ARTA SKYnet ID sign-in form using `ARTAID_URL` and `ARTAID_SITE_ID`
+   (see [Passing settings to the frontend](#passing-settings-to-the-frontend)).
+2. After sign-in, ID redirects the user to the site's `/auth/{code}` page.
+3. The frontend posts the code to the package route:
+
+   ```http
+   POST /auth
+   Content-Type: application/json
+
+   { "hash": "<64-character code>" }
+   ```
+
+4. The package exchanges the code with ID, creates or updates the local user, logs them in and returns:
+
+   ```json
+   {
+       "user": { "id": 1, "email": "user@example.com", "...": "..." },
+       "token": "1|plain-text-sanctum-token"
+   }
+   ```
+
+Errors: `422` invalid code format, `403` the code was rejected by ID, `503` ID is unreachable.
+
+Use whichever result fits your app:
+
+- **Session (Blade, Livewire, Inertia, same-domain SPA):** the user is logged in with `Auth::login`.
+  For the session to persist, add the `web` middleware in the config (the request then also needs the CSRF token):
+
+  ```php
+  'middleware' => ['web'],
+  ```
+
+- **Token (separate SPA, mobile app, API clients):** store the returned Sanctum `token` and send it as
+  `Authorization: Bearer <token>`. The session is not needed, so the middleware can stay empty or be `['api']`.
+
+### Passing settings to the frontend
+
+`ARTAID_URL` and `ARTAID_SITE_ID` are public values, so any way of delivering them to the browser works.
+`ARTAID_SERVICE_KEY` must never be sent to the frontend.
+
+**Blade / Livewire** — render them into the page:
+
+```blade
+<script>
+    window.artaid = @json(['url' => config('artaid.url'), 'site_id' => config('artaid.site_id')]);
+</script>
+```
+
+**Inertia** — share them as props in `HandleInertiaRequests::share()`:
+
+```php
+'artaid' => [
+    'url'     => config('artaid.url'),
+    'site_id' => config('artaid.site_id'),
+],
+```
+
+**Separate SPA or mobile app** — either set them in the frontend's own build config, or expose them
+from a route in your app:
+
+```php
+Route::get('/artaid/config', fn () => [
+    'url'     => config('artaid.url'),
+    'site_id' => config('artaid.site_id'),
+]);
+```
+
+Example of sending the code from the `/auth/{code}` page in plain JavaScript:
+
+```js
+const code = location.pathname.split('/').pop();
+
+const response = await fetch('/auth', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ hash: code }),
+    credentials: 'include', // keep the session cookie (session mode)
+});
+
+const { user, token } = await response.json();
+```
+
+With the `web` middleware, also send the `X-XSRF-TOKEN` header (axios does this automatically).
+
+### Matching existing users
+
+On sign-in the user is looked up by the link in `artaid_accounts`. If there is none, an existing local user
+with the same email who is not yet linked to any ID account is linked. Otherwise a new user is created with
+a random password (local passwords are not used: sign-in only goes through ID).
+
+## Events
+
+Two model events are fired after the transaction commits:
+
+```php
+// In AppServiceProvider::boot() or the model's booted()
+User::registred(function (User $user) {
+    // first sign-in: a local user was created
+});
+
+User::authorized(function (User $user) {
+    // sign-in of an existing user
+});
+```
+
+## Syncing changes back to ID
+
+When a linked user's editable column changes (the model's `updated` event), the package dispatches
+`Artaskynet\Id\Jobs\PushUserToArtaid` after the transaction commits. The job sends the current values
+of all editable fields, so several quick changes end up with the latest state.
+
+- A queue worker must be running (`php artisan queue:work`) unless you use the `sync` driver.
+- The job retries up to 5 times with backoff on server or network errors.
+- If ID rejects the change (4xx), it is logged and not retried; the local copy is realigned on the next sign-in.
+
+To save changes without sending them to ID:
+
+```php
+User::withoutArtaidPush(fn () => $user->update(['phone' => $phone]));
+```
+
+To turn pushing off entirely, set `ARTAID_PUSH=false`.
+
+## Helpers
+
+```php
+$user->artaidId();                          // ID account UUID, or null for a local-only user
+$user->artaidAccount;                       // ArtaidAccount model (artaid_id, roles, avatar, avatar_thumbhash, synced_at)
+$user->artaidAccount?->roles;               // user's roles in ID at the last sign-in
+$user->artaidAvatar();                      // absolute http(s) URL of the ID avatar at the last sign-in, or null
+$user->artaidAvatarThumbhash();             // base64 ThumbHash of that avatar for a blurred placeholder, or null
+User::whereArtaidId($uuid)->first();        // find a user by ID account UUID
+$user->isAdmin();                           // value of the `admin` column
+```
+
+## License
+
+MIT
