@@ -7,13 +7,20 @@ use Artaskynet\Id\Models\ArtaidAccount;
 use Closure;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\MassAssignmentException;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Notifications\Notifiable;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
 use Laravel\Sanctum\HasApiTokens;
+use RuntimeException;
 
 trait hasArtaId
 {
     use HasFactory, Notifiable, HasApiTokens;
+
+	protected array $artaidProfileChanges = [];
 
 	/**
 	 * Пока true, изменения не отправляются в ID: так пакет сохраняет данные, пришедшие из ID.
@@ -25,8 +32,15 @@ trait hasArtaId
 	public static function boothasArtaId(): void
 	{
 		static::updated(function (self $user) {
-			if (! static::$artaidPushPaused && config('artaid.push', true) && $user->artaidPushableChanges()) {
-				PushUserToArtaid::dispatch($user);
+			// Копия имени в artaid_accounts следует за правкой имени на сайте.
+			$name = config('artaid.attributes.name');
+			if ($name && $user->wasChanged($name)) {
+				$user->artaidAccount()->update(['name' => $user->getAttribute($name)]);
+			}
+
+			$fields = array_keys(array_intersect(static::artaidEditableColumns(), array_keys($user->getChanges())));
+			if ($fields && ! static::$artaidPushPaused && config('artaid.push', true) && $user->artaidAccount()->exists()) {
+				PushUserToArtaid::dispatch($user->withoutRelations(), $fields);
 			}
 		});
 	}
@@ -35,7 +49,8 @@ trait hasArtaId
     {
         $this->addObservableEvents([
 			'registred',
-			'authorized'
+			'authorized',
+			'revoked',
 		]);
     }
 
@@ -60,7 +75,7 @@ trait hasArtaId
 	public static function artaidEditableColumns(): array
 	{
 		return array_intersect_key(
-			config('artaid.attributes', []),
+			array_diff_key(config('artaid.attributes', []), ArtaidAccount::PROFILE_COLUMNS),
 			array_flip(config('artaid.editable', []))
 		);
 	}
@@ -70,12 +85,159 @@ trait hasArtaId
 	 */
 	public function artaidPayload(): array
 	{
-		return array_map(fn (string $column) => $this->getAttribute($column), static::artaidEditableColumns());
+		$payload = array_map(fn (string $column) => $this->getAttribute($column), static::artaidEditableColumns());
+
+		foreach (Arr::only(ArtaidAccount::PROFILE_COLUMNS, config('artaid.editable', [])) as $field => $column) {
+			$payload[$field] = $this->artaidAccount?->getAttribute($column);
+		}
+
+		return $payload;
+	}
+
+	/**
+	 * Поля профиля хранятся не в users, поэтому стандартная проверка $guarded (по колонкам таблицы)
+	 * их отбросила бы. Здесь они проходят ту же проверку $fillable/$guarded по имени поля.
+	 */
+	public function fill(array $attributes)
+	{
+		$fields = [...array_keys(ArtaidAccount::PROFILE_COLUMNS), ...array_values(ArtaidAccount::PROFILE_COLUMNS)];
+		parent::fill(Arr::except($attributes, $fields));
+
+		foreach (Arr::only($attributes, $fields) as $field => $value) {
+			if ($this->artaidProfileFillable($field)) {
+				$this->setAttribute($field, $value);
+			} elseif ($this->totallyGuarded() || static::preventsSilentlyDiscardingAttributes()) {
+				throw new MassAssignmentException(sprintf(
+					'Add [%s] to fillable property to allow mass assignment on [%s].', $field, get_class($this)
+				));
+			}
+		}
+
+		return $this;
+	}
+
+	protected function artaidProfileFillable(string $field): bool
+	{
+		if (static::isUnguarded() || in_array($field, $this->getFillable(), true)) {
+			return true;
+		}
+
+		$guarded = $this->getGuarded();
+
+		return $this->getFillable() === [] && $guarded !== ['*'] && ! in_array($field, $guarded, true);
+	}
+
+	public function setAttribute($key, $value)
+	{
+		$field = isset(ArtaidAccount::PROFILE_COLUMNS[$key])
+			? $key
+			: array_search($key, ArtaidAccount::PROFILE_COLUMNS, true);
+
+		if ($field === false) {
+			return parent::setAttribute($key, $value);
+		}
+
+		$this->artaidProfileChanges[$field] = $value;
+
+		return $this;
+	}
+
+	public function save(array $options = [])
+	{
+		if ($this->artaidProfileChanges === []) {
+			return parent::save($options);
+		}
+
+		$rules = [
+			'last_name' => ['nullable', 'string', 'max:255'],
+			'middle_name' => ['nullable', 'string', 'max:255'],
+			'phone' => ['nullable', 'string', 'max:64'],
+		];
+		foreach (array_diff(array_keys($rules), config('artaid.editable', [])) as $field) {
+			$rules[$field] = ['missing'];
+		}
+		$data = Validator::make($this->artaidProfileChanges, $rules)->validate();
+
+		return $this->getConnection()->transaction(function () use ($options, $data) {
+			$account = $this->artaidAccount()->lockForUpdate()->first();
+			if (! $account) {
+				throw ValidationException::withMessages(['artaid' => 'Пользователь не связан с учётной записью ARTA SKYnet ID.']);
+			}
+
+			if (! parent::save($options)) {
+				return false;
+			}
+
+			foreach ($data as $field => $value) {
+				$account->setAttribute(ArtaidAccount::PROFILE_COLUMNS[$field], $value);
+			}
+
+			$fields = array_keys(array_intersect(ArtaidAccount::PROFILE_COLUMNS, array_keys($account->getDirty())));
+			if ($fields && ! $account->save()) {
+				throw new RuntimeException('Не удалось сохранить профиль ARTA SKYnet ID.');
+			}
+			$this->setRelation('artaidAccount', $account);
+			$this->artaidProfileChanges = [];
+
+			if ($fields && static::getEventDispatcher() && ! static::$artaidPushPaused && config('artaid.push', true)) {
+				PushUserToArtaid::dispatch($this->withoutRelations(), $fields);
+			}
+
+			return true;
+		});
+	}
+
+	public function getSurnameAttribute(?string $value): mixed
+	{
+		return $this->artaidProfileValue('last_name', $value);
+	}
+
+	public function getPatronymicAttribute(?string $value): mixed
+	{
+		return $this->artaidProfileValue('middle_name', $value);
+	}
+
+	public function getPhoneAttribute(?string $value): mixed
+	{
+		return $this->artaidProfileValue('phone', $value);
+	}
+
+	protected function artaidProfileValue(string $field, ?string $legacy): mixed
+	{
+		if (array_key_exists($field, $this->artaidProfileChanges)) {
+			return $this->artaidProfileChanges[$field];
+		}
+
+		return $this->artaidAccount
+			? $this->artaidAccount->getAttribute(ArtaidAccount::PROFILE_COLUMNS[$field])
+			: $legacy;
 	}
 
 	public function artaidAccount(): HasOne
 	{
 		return $this->hasOne(ArtaidAccount::class, 'user_id');
+	}
+
+	/**
+	 * Почему сайт не пускает пользователя, хотя ID выдал ему код входа, или null.
+	 * Переопределите в модели, чтобы учесть локальный бан и другие правила сайта.
+	 */
+	public function artaidSignInDenial(): ?string
+	{
+		if (method_exists($this, 'trashed') && $this->trashed()) {
+			return 'Учётная запись на этом сайте удалена. Обратитесь к администратору сайта.';
+		}
+
+		return null;
+	}
+
+	/**
+	 * Причина, по которой ID закрыл пользователю вход на сайты, или null, если доступ открыт.
+	 * Токены такого пользователя уже отозваны; сессии сайт закрывает сам (событие revoked).
+	 */
+	public function artaidDenial(): ?string
+	{
+		return $this->artaidAccount?->denied_reason;
 	}
 
 	/**
@@ -107,12 +269,6 @@ trait hasArtaId
 		$query->whereHas('artaidAccount', fn (Builder $account) => $account->where('artaid_id', $artaidId));
 	}
 
-	protected function artaidPushableChanges(): bool
-	{
-		return array_intersect(static::artaidEditableColumns(), array_keys($this->getChanges()))
-			&& $this->artaidAccount()->exists();
-	}
-
 	public static function registred(Closure $callback): void
     {
         static::registerModelEvent('registred', $callback);
@@ -132,6 +288,19 @@ trait hasArtaId
     {
         $this->fireModelEvent('authorized', false);
     }
+
+	/**
+	 * ID закрыл пользователю доступ: токены уже удалены.
+	 */
+	public static function revoked(Closure $callback): void
+	{
+		static::registerModelEvent('revoked', $callback);
+	}
+
+	public function fireRevokedEvent(): void
+	{
+		$this->fireModelEvent('revoked', false);
+	}
 
     public function isAdmin() {
         return $this->admin ? true : false;

@@ -5,7 +5,10 @@ Sign-in through [ARTA SKYnet ID](https://id.artasky.net) for Laravel application
 The package:
 
 - registers a `POST /auth` route that exchanges a one-time code from ARTA SKYnet ID for the user's data;
-- creates or updates the local copy of the user and logs them in (session + Sanctum token);
+- creates or updates the local copy of the user and issues a Sanctum token with a limited lifetime
+  (and logs them into the session when the route runs with the `web` middleware);
+- registers a signed `POST /artaid/webhook` route: ID notifies the site when a user's access, roles or data
+  change, and the package updates the local copy and revokes tokens when access is closed;
 - links local users to ID accounts through its own `artaid_accounts` table, leaving `users` untouched;
 - sends changes to editable fields (name, phone, …) back to ID through a queued job.
 
@@ -24,7 +27,7 @@ composer require artaskynet/id
 
 The service provider is discovered automatically.
 
-Run the migrations that create the `artaid_accounts` table (and add its `avatar` column after an update):
+Run the package migrations:
 
 ```bash
 php artisan migrate
@@ -47,6 +50,8 @@ ARTAID_SERVICE_KEY=sk_...
 | `ARTAID_SERVICE_KEY` | —                        | Site service key (`sk_…`). **Server-side only**, never expose it.        |
 | `ARTAID_ROUTE`       | `/auth`                  | Route the frontend posts the code to.                                    |
 | `ARTAID_PUSH`        | `true`                   | Send local changes to editable fields back to ID.                        |
+| `ARTAID_GUARD`       | `web`                    | Guard used for the session sign-in when the request has a session.       |
+| `ARTAID_TOKEN_TTL`   | `43200` (30 days)        | Lifetime of issued tokens in minutes; empty for tokens that never expire. |
 
 The service key is shown once when the site is added in ID. Issue a new one from the site card
 ("Issue new key") or with `php artisan sites:key {site}` on the ID server.
@@ -61,7 +66,13 @@ php artisan vendor:publish --tag=artaid-config
 
 This creates `config/artaid.php`. Options:
 
-- `route`, `middleware` — path and middleware of the sign-in route.
+- `route`, `middleware` — path and middleware of the sign-in route (`throttle:20,1` by default).
+- `guard` — guard for the session sign-in.
+- `token.name`, `token.ttl` — name and lifetime (minutes) of issued tokens. Expired tokens of the user
+  are deleted on every sign-in.
+- `webhook.route`, `webhook.middleware`, `webhook.tolerance` — the route for ID notifications, its middleware
+  and the allowed clock difference of the signature, in seconds. ID always posts to `{site url}/artaid/webhook`;
+  set `route` to `null` only to turn notifications off.
 - `attributes` — map of ID field => local `users` column. These columns are overwritten on every sign-in:
   ID owns the account, the local row only mirrors it.
 
@@ -69,14 +80,14 @@ This creates `config/artaid.php`. Options:
   'attributes' => [
       'email'       => 'email',
       'name'        => 'name',
-      'last_name'   => 'surname',
-      'middle_name' => 'patronymic',
-      'phone'       => 'phone',
       'is_admin'    => 'admin',
   ],
   ```
 
-  Every mapped column must exist in your `users` table. Remove the entries you don't need.
+  Every mapped column must exist in your `users` table. The `last_name`, `middle_name` and `phone` fields
+  are stored as `surname`, `patronymic` and `phone` in `artaid_accounts`. The name is also copied to
+  `artaid_accounts.name`, so that table holds every user field from ID; the copy follows both sync from ID
+  and edits of the name on the site.
 - `editable` — ID fields the site may change itself. Email, password and roles can only be changed in ID.
 - `push` — enable or disable sending changes back to ID.
 - `timeout` — HTTP timeout for requests to ID, in seconds.
@@ -113,6 +124,8 @@ The trait already includes `HasFactory`, `Notifiable` and Sanctum's `HasApiToken
 model's own `use` list to avoid conflicts.
 
 The package sets attributes directly, so the mapped columns don't need to be in `$fillable`.
+Profile fields (`surname`/`last_name`, `patronymic`/`middle_name`, `phone`) obey `$fillable`/`$guarded`
+in `fill()`, `update()` and `create()` like regular attributes: list them in `$fillable` to allow mass assignment.
 
 ## Sign-in flow
 
@@ -131,7 +144,7 @@ The package does not depend on any frontend stack: it works with Blade, Livewire
    { "hash": "<64-character code>" }
    ```
 
-4. The package exchanges the code with ID, creates or updates the local user, logs them in and returns:
+4. The package exchanges the code with ID, creates or updates the local user, issues a token and returns:
 
    ```json
    {
@@ -140,16 +153,21 @@ The package does not depend on any frontend stack: it works with Blade, Livewire
    }
    ```
 
-Errors: `422` invalid code format, `403` the code was rejected by ID, `503` ID is unreachable.
+Errors: `422` invalid code format, `403` the code was rejected by ID or the site denies sign-in
+(see [Denying sign-in locally](#denying-sign-in-locally)), `409` the email belongs to another linked user,
+`429` too many attempts, `503` ID is unreachable.
 
 Use whichever result fits your app:
 
-- **Session (Blade, Livewire, Inertia, same-domain SPA):** the user is logged in with `Auth::login`.
-  For the session to persist, add the `web` middleware in the config (the request then also needs the CSRF token):
+- **Session (Blade, Livewire, Inertia, same-domain SPA):** add the `web` middleware in the config. The user is
+  then logged into the `guard` (`web` by default) and the session ID is regenerated. Do not exclude the route
+  from CSRF verification: otherwise another site could sign a visitor into someone else's account.
 
   ```php
-  'middleware' => ['web'],
+  'middleware' => ['web', 'throttle:20,1'],
   ```
+
+  Without a session (the default) the package only issues the token.
 
 - **Token (separate SPA, mobile app, API clients):** store the returned Sanctum `token` and send it as
   `Authorization: Bearer <token>`. The session is not needed, so the middleware can stay empty or be `['api']`.
@@ -209,9 +227,50 @@ On sign-in the user is looked up by the link in `artaid_accounts`. If there is n
 with the same email who is not yet linked to any ID account is linked. Otherwise a new user is created with
 a random password (local passwords are not used: sign-in only goes through ID).
 
+### Denying sign-in locally
+
+ID only issues codes to users who may sign in to sites. To apply the site's own rules (a local ban, a deleted
+account), override `artaidSignInDenial()` in the model: return a message to refuse sign-in with `403`, or `null`.
+By default soft-deleted users are refused.
+
+```php
+public function artaidSignInDenial(): ?string
+{
+    return $this->banned_at ? 'Your account on this site is blocked.' : null;
+}
+```
+
+## Notifications from ID
+
+When an administrator changes a user in ID (enables or disables them, changes roles or email, adds or removes
+them as a site administrator), ID sends the current data to every site the user has signed in to:
+
+```http
+POST {site url}/artaid/webhook
+X-Artaid-Signature: t=1765440000,v1=<hex>
+Content-Type: application/json
+
+{ "event": "user.updated", "user": { "id": "…", "email": "…", "is_admin": false, "roles": [], "version": 1765440000123456,
+  "access": { "allowed": false, "reason": "…" }, "…": "…" } }
+```
+
+The package checks the signature: HMAC-SHA256 of `"{t}.{body}"` with the SHA-256 of `ARTAID_SERVICE_KEY` as the
+key, and `t` no further than `webhook.tolerance` seconds from now. A notification older than the data the site
+already has (by `version`) is skipped. Users who never signed in to the site are ignored.
+
+Then the package:
+
+- overwrites the mapped columns (`email`, `name`, `admin`, …), roles, avatar and profile fields, as on sign-in;
+- when access is closed: stores the reason (`$user->artaidDenial()`), deletes all Sanctum tokens of the user
+  and fires the `revoked` event. Sessions are up to the site: end them in the event handler if you use them.
+  The next successful sign-in clears the reason.
+
+The route has no `web` middleware: the request comes from the ID server, not a browser. If the site's backend is
+not served at the site URL registered in ID, proxy `/artaid/webhook` to it.
+
 ## Events
 
-Two model events are fired after the transaction commits:
+Model events are fired after the transaction commits:
 
 ```php
 // In AppServiceProvider::boot() or the model's booted()
@@ -222,17 +281,39 @@ User::registred(function (User $user) {
 User::authorized(function (User $user) {
     // sign-in of an existing user
 });
+
+User::revoked(function (User $user) {
+    // ID closed access: tokens are already deleted, $user->artaidDenial() holds the reason
+});
 ```
 
 ## Syncing changes back to ID
 
-When a linked user's editable column changes (the model's `updated` event), the package dispatches
-`Artaskynet\Id\Jobs\PushUserToArtaid` after the transaction commits. The job sends the current values
-of all editable fields, so several quick changes end up with the latest state.
+Use the usual Eloquent model methods on a user linked to ID:
+
+```php
+$user->update([
+    'surname' => 'Иванова',
+    'patronymic' => 'Сергеевна',
+    'phone' => '+7 900 000-00-00',
+]);
+
+$user->phone = null;
+$user->save();
+```
+
+`last_name` and `middle_name` are also accepted as input aliases. Pass `null` to clear a field.
+Read the current values as `$user->surname`, `$user->patronymic` and `$user->phone`. Add these
+names to the model's `$appends` if they should be serialized and the local table has no such columns.
+Use a model instance for writes so Eloquent calls the trait. Query-builder updates bypass the model.
+
+After commit, `Artaskynet\Id\Jobs\PushUserToArtaid` sends the current values of the changed fields
+to ID. The trait validates profile fields before writing and requires a linked account.
 
 - A queue worker must be running (`php artisan queue:work`) unless you use the `sync` driver.
 - The job retries up to 5 times with backoff on server or network errors.
-- If ID rejects the change (4xx), it is logged and not retried; the local copy is realigned on the next sign-in.
+- If ID rejects the change (4xx), it is logged and not retried; the local copy is realigned on the next sign-in
+  or notification from ID.
 
 To save changes without sending them to ID:
 
@@ -246,7 +327,8 @@ To turn pushing off entirely, set `ARTAID_PUSH=false`.
 
 ```php
 $user->artaidId();                          // ID account UUID, or null for a local-only user
-$user->artaidAccount;                       // ArtaidAccount model (artaid_id, roles, avatar, avatar_thumbhash, synced_at)
+$user->artaidAccount;                       // ArtaidAccount model (artaid_id, roles, avatar, avatar_thumbhash, denied_reason, synced_at)
+$user->artaidDenial();                      // why ID closed access, or null
 $user->artaidAccount?->roles;               // user's roles in ID at the last sign-in
 $user->artaidAvatar();                      // absolute http(s) URL of the ID avatar at the last sign-in, or null
 $user->artaidAvatarThumbhash();             // base64 ThumbHash of that avatar for a blurred placeholder, or null

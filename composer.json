@@ -35,6 +35,6 @@
         "illuminate/http": "^9.0|^10.0|^11.0|^12.0",
         "illuminate/database": "^9.0|^10.0|^11.0|^12.0",
         "illuminate/queue": "^9.0|^10.0|^11.0|^12.0",
-        "laravel/sanctum": "^3.0|^4.0"
+        "laravel/sanctum": "^3.3|^4.0"
     }
 }

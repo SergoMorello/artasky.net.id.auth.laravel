@@ -10,15 +10,29 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  *
  * @property string $artaid_id UUID пользователя в ID
  * @property array|null $roles роли пользователя в ID на момент последней синхронизации
+ * @property string|null $name имя из ID (копия колонки имени в users)
  * @property string|null $avatar абсолютная ссылка на аватарку в ID
  * @property string|null $avatar_thumbhash ThumbHash аватарки в base64
+ * @property string|null $denied_reason причина, по которой ID закрыл вход на сайты; null — доступ открыт
+ * @property int|null $version версия последних принятых данных из ID (микросекунды)
  */
 class ArtaidAccount extends Model
 {
-	protected $fillable = ['artaid_id', 'roles', 'avatar', 'avatar_thumbhash', 'synced_at'];
+	/** Поле API ID => колонка связанной учётки. */
+	public const PROFILE_COLUMNS = [
+		'last_name' => 'surname',
+		'middle_name' => 'patronymic',
+		'phone' => 'phone',
+	];
+
+	protected $fillable = [
+		'artaid_id', 'roles', 'name', 'avatar', 'avatar_thumbhash', 'surname', 'patronymic', 'phone',
+		'denied_reason', 'version', 'synced_at',
+	];
 
 	protected $casts = [
 		'roles' => 'array',
+		'version' => 'integer',
 		'synced_at' => 'datetime',
 	];
 

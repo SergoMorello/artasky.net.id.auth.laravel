@@ -8,13 +8,13 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
+use Illuminate\Queue\Middleware\WithoutOverlapping;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Log;
 
 /**
- * Отправляет в ID текущие значения редактируемых полей локального пользователя.
- * Берутся значения на момент выполнения, поэтому несколько изменений подряд
- * дают в итоге последнее состояние, в каком бы порядке ни выполнились задачи.
+ * Отправляет в ID текущие значения изменённых полей локального пользователя.
  */
 class PushUserToArtaid implements ShouldQueue
 {
@@ -24,9 +24,13 @@ class PushUserToArtaid implements ShouldQueue
 
 	public bool $deleteWhenMissingModels = true;
 
-	public function __construct(public Model $user)
+	// null поддерживает задачи, поставленные в очередь до перехода на частичный PATCH.
+	public ?array $fields = null;
+
+	public function __construct(public Model $user, ?array $fields = null)
 	{
 		$this->afterCommit = true;
+		$this->fields = $fields;
 	}
 
 	public function backoff(): array
@@ -34,14 +38,28 @@ class PushUserToArtaid implements ShouldQueue
 		return [10, 60, 300, 900];
 	}
 
+	public function middleware(): array
+	{
+		return [(new WithoutOverlapping($this->user->getKey()))->releaseAfter(30)->expireAfter(60)];
+	}
+
 	public function handle(ArtaidClient $client): void
 	{
-		$artaidId = $this->user->artaidId();
+		$user = $this->user->fresh(['artaidAccount']);
+		$artaidId = $user?->artaidId();
 		if (! $artaidId) {
 			return;
 		}
 
-		$response = $client->updateUser($artaidId, $this->user->artaidPayload());
+		$payload = $user->artaidPayload();
+		if ($this->fields !== null) {
+			$payload = Arr::only($payload, $this->fields);
+		}
+		if ($payload === []) {
+			return;
+		}
+
+		$response = $client->updateUser($artaidId, $payload);
 
 		// 4xx: ID отклонил изменение (не та учётка, неверные данные). Повтор не поможет;
 		// локальная копия выровняется при следующем входе.

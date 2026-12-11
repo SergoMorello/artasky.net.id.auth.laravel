@@ -31,5 +31,12 @@ class ArtaidServiceProvider extends ServiceProvider
 		Route::middleware(config('artaid.middleware', []))
 			->post(config('artaid.route', '/auth'), [Artaid::class, 'auth'])
 			->name('artaid.auth');
+
+		// Служебные уведомления ID. Без web: запрос приходит от сервера ID и проверяется подписью, а не CSRF.
+		if ($webhook = config('artaid.webhook.route')) {
+			Route::middleware(config('artaid.webhook.middleware', []))
+				->post($webhook, ArtaidWebhook::class)
+				->name('artaid.webhook');
+		}
 	}
 }

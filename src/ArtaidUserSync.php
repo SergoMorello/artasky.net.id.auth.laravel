@@ -1,0 +1,219 @@
+<?php
+
+namespace Artaskynet\Id;
+
+use Artaskynet\Id\Models\ArtaidAccount;
+use Closure;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
+use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
+
+/**
+ * Перенос данных пользователя из ARTA SKYnet ID в локальную копию: при входе и по служебным уведомлениям ID.
+ */
+class ArtaidUserSync
+{
+	/**
+	 * Данные пользователя из ID пригодны для синхронизации.
+	 */
+	public static function valid(mixed $remote): bool
+	{
+		return is_array($remote) && is_string($remote['id'] ?? null) && is_string($remote['email'] ?? null);
+	}
+
+	/**
+	 * Находит или создаёт локальную копию и перезаписывает управляемые поля данными из ID.
+	 *
+	 * @throws ConflictHttpException почта принадлежит другому связанному пользователю
+	 * @throws AccessDeniedHttpException сайт не пускает пользователя (artaidSignInDenial)
+	 */
+	public function signIn(array $remote): Model
+	{
+		return $this->transaction(function () use ($remote) {
+			$account = $this->account($remote['id']);
+			$user = $this->resolve($account, $remote['email']) ?? new ($this->model());
+
+			if ($user->exists && $denial = $user->artaidSignInDenial()) {
+				throw new AccessDeniedHttpException($denial);
+			}
+
+			$created = ! $user->exists;
+			// ID выдал код входа, значит, доступ открыт.
+			$this->apply($user, $remote, ['denied_reason' => null]);
+
+			DB::afterCommit(fn () => $created ? $user->fireRegistredEvent() : $user->fireAuthorizedEvent());
+
+			return $user;
+		});
+	}
+
+	/**
+	 * Применяет служебное уведомление ID к уже связанной копии. Если доступ закрыт, отзывает токены пользователя.
+	 *
+	 * @param  string|null  $denial  причина закрытого доступа или null
+	 * @return Model|null пользователь или null, если он не связан с сайтом или уведомление устарело
+	 *
+	 * @throws ConflictHttpException новая почта принадлежит другому пользователю сайта
+	 */
+	public function update(array $remote, ?string $denial): ?Model
+	{
+		return $this->transaction(function () use ($remote, $denial) {
+			$account = $this->account($remote['id']);
+			if (! $account || $this->stale($account, $remote)) {
+				return null;
+			}
+
+			$user = $this->users()->lockForUpdate()->find($account->user_id);
+			if (! $user) {
+				return null;
+			}
+
+			$revoked = $denial !== null && $account->denied_reason === null;
+			$access = [
+				'denied_reason' => $denial === null ? null : Str::limit($denial, 250),
+				'version' => is_int($remote['version'] ?? null) ? $remote['version'] : null,
+				'synced_at' => now(),
+			];
+
+			try {
+				$this->resolve($account, $remote['email']);
+				$this->apply($user, $remote, $access);
+			} catch (ConflictHttpException $exception) {
+				// Закрытие доступа применяется и тогда, когда данные профиля принять нельзя.
+				if ($denial === null) {
+					throw $exception;
+				}
+				$account->update($access);
+				$user->setRelation('artaidAccount', $account);
+			}
+
+			if ($denial !== null) {
+				$user->tokens()->delete();
+			}
+			if ($revoked) {
+				DB::afterCommit(fn () => $user->fireRevokedEvent());
+			}
+
+			return $user;
+		});
+	}
+
+	/**
+	 * @return class-string<Model>
+	 */
+	private function model(): string
+	{
+		return config('auth.providers.users.model');
+	}
+
+	/**
+	 * Запрос пользователей, включая удалённых мягко: такой пользователь остаётся связан со своей учёткой ID.
+	 */
+	private function users(): Builder
+	{
+		$model = $this->model();
+		$query = $model::query();
+
+		return in_array(SoftDeletes::class, class_uses_recursive($model), true) ? $query->withTrashed() : $query;
+	}
+
+	private function transaction(Closure $callback): mixed
+	{
+		return DB::transaction($callback, 3);
+	}
+
+	private function account(string $artaidId): ?ArtaidAccount
+	{
+		return ArtaidAccount::where('artaid_id', $artaidId)->lockForUpdate()->first();
+	}
+
+	/**
+	 * Пользователь, связанный с учёткой, или (для старых записей) ещё не связанный владелец почты.
+	 */
+	private function resolve(?ArtaidAccount $account, string $email): ?Model
+	{
+		$user = $account ? $this->users()->lockForUpdate()->find($account->user_id) : null;
+		$emailOwner = $this->users()->where(config('artaid.attributes.email', 'email'), $email)->lockForUpdate()->first();
+
+		if ($emailOwner && ($user ? ! $user->is($emailOwner) : $emailOwner->artaidAccount()->exists())) {
+			throw new ConflictHttpException('Эта почта уже связана с другой учётной записью. Обратитесь к администратору сайта.');
+		}
+
+		return $user ?? $emailOwner;
+	}
+
+	/**
+	 * Уведомление собрано раньше данных, которые сайт уже принял.
+	 */
+	private function stale(ArtaidAccount $account, array $remote): bool
+	{
+		$version = $remote['version'] ?? null;
+
+		return is_int($version) && $account->version !== null && $version <= $account->version;
+	}
+
+	private function apply(Model $user, array $remote, array $extra): void
+	{
+		foreach (array_diff_key(config('artaid.attributes', []), ArtaidAccount::PROFILE_COLUMNS) as $field => $column) {
+			if (array_key_exists($field, $remote)) {
+				$user->setAttribute($column, $remote[$field]);
+			}
+		}
+
+		if (! $user->exists && ! $user->getAttribute('password')) {
+			// Пароль локальной копии не используется: вход только через ID.
+			$user->setAttribute('password', Hash::make(Str::random(64)));
+		}
+
+		// Данные пришли из ID: обратно их отправлять не нужно.
+		$user::withoutArtaidPush(fn () => $user->save());
+
+		$avatar = $this->avatarUrl($remote['avatar'] ?? null);
+		$attributes = [
+			'artaid_id' => $remote['id'],
+			'roles' => $remote['roles'] ?? null,
+			'avatar' => $avatar,
+			'avatar_thumbhash' => $avatar ? $this->thumbhash($remote['avatar_thumbhash'] ?? null) : null,
+			'version' => is_int($remote['version'] ?? null) ? $remote['version'] : null,
+			'synced_at' => now(),
+			...$extra,
+		];
+		foreach (ArtaidAccount::PROFILE_COLUMNS as $field => $column) {
+			if (array_key_exists($field, $remote)) {
+				$attributes[$column] = $remote[$field];
+			}
+		}
+		if (array_key_exists('name', $remote)) {
+			$attributes['name'] = $remote['name'];
+		}
+
+		// Ответ сериализует пользователя: связь должна отражать только что сохранённые данные.
+		$user->setRelation('artaidAccount', $user->artaidAccount()->updateOrCreate([], $attributes));
+	}
+
+	/**
+	 * Ссылка на аватарку из ID, если это абсолютный http(s)-адрес: её выводят в src картинки
+	 * на сайте, поэтому другие схемы (javascript:, data:) и относительные пути отбрасываются.
+	 */
+	private function avatarUrl(mixed $url): ?string
+	{
+		if (! is_string($url) || strlen($url) > 2048 || ! filter_var($url, FILTER_VALIDATE_URL)) {
+			return null;
+		}
+
+		return in_array(strtolower((string) parse_url($url, PHP_URL_SCHEME)), ['http', 'https'], true) ? $url : null;
+	}
+
+	/**
+	 * ThumbHash аватарки в base64 (обычном или URL-safe) или null.
+	 */
+	private function thumbhash(mixed $hash): ?string
+	{
+		return is_string($hash) && preg_match('#\A[A-Za-z0-9+/_-]{5,252}={0,2}\z#', $hash) ? $hash : null;
+	}
+}
