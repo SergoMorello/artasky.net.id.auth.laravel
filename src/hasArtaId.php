@@ -51,6 +51,7 @@ trait hasArtaId
 			'registred',
 			'authorized',
 			'revoked',
+			'synced',
 		]);
     }
 
@@ -269,6 +270,26 @@ trait hasArtaId
 		$query->whereHas('artaidAccount', fn (Builder $account) => $account->where('artaid_id', $artaidId));
 	}
 
+	/**
+	 * Пользователи, которые владеют одной из компаний ID или работают в ней.
+	 *
+	 * @param  array<string>  $companyIds  UUID компаний в ID
+	 */
+	public function scopeInArtaidCompanies(Builder $query, array $companyIds): void
+	{
+		$query->whereHas('artaidAccount.companies', fn (Builder $companies) => $companies->whereKey($companyIds));
+	}
+
+	/**
+	 * UUID компаний ID, которыми пользователь владеет или в которых работает, по последним данным из ID.
+	 *
+	 * @return list<string>
+	 */
+	public function artaidCompanyIds(): array
+	{
+		return $this->artaidAccount?->companies()->pluck('artaid_companies.id')->all() ?? [];
+	}
+
 	public static function registred(Closure $callback): void
     {
         static::registerModelEvent('registred', $callback);
@@ -300,6 +321,20 @@ trait hasArtaId
 	public function fireRevokedEvent(): void
 	{
 		$this->fireModelEvent('revoked', false);
+	}
+
+	/**
+	 * Данные из ID применены к локальной копии: при входе, по уведомлению ID и командой artaid:refresh.
+	 * Срабатывает после фиксации транзакции и раньше registred/authorized; компании уже обновлены.
+	 */
+	public static function synced(Closure $callback): void
+	{
+		static::registerModelEvent('synced', $callback);
+	}
+
+	public function fireSyncedEvent(): void
+	{
+		$this->fireModelEvent('synced', false);
 	}
 
     public function isAdmin() {

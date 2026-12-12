@@ -268,6 +268,38 @@ Then the package:
 The route has no `web` middleware: the request comes from the ID server, not a browser. If the site's backend is
 not served at the site URL registered in ID, proxy `/artaid/webhook` to it.
 
+## Companies
+
+ID sends the companies a user owns or works in with the user's data: on sign-in and in every notification
+(ID also notifies the sites of a company's people when the company or its staff change). The package keeps them in
+two tables of its own:
+
+- `artaid_companies` — one row per company, keyed by its UUID in ID (`name`, `legal_form`, `logo`, `owner_artaid_id`);
+- `artaid_company_members` — which linked account is in which company, with `role` (`owner`, `admin`, `employee`)
+  and `position` (its name in ID, null for the owner).
+
+A user's list is replaced as a whole on every sync, so someone who left a company drops out of it on the next
+notification. Only users who have signed in to the site are there: the site knows no one else.
+
+```php
+$user->artaidCompanyIds();                                  // UUIDs of the user's companies
+$user->artaidAccount->companies;                            // ArtaidCompany models, with pivot->role and pivot->position
+User::inArtaidCompanies($user->artaidCompanyIds())->get();  // everyone on the site from the same companies
+```
+
+### Refreshing users from ID
+
+Data arrives on sign-in and with notifications. To fetch it for users who have not signed in since the package
+was updated (for example, to fill in their companies), run:
+
+```bash
+php artisan artaid:refresh             # every linked user
+php artisan artaid:refresh --user=12   # only these local users
+```
+
+The command asks ID for each user (`GET /api/v1/sso/users/{id}` with the site key) and applies the answer as a
+notification would, closed access included.
+
 ## Events
 
 Model events are fired after the transaction commits:
@@ -284,6 +316,11 @@ User::authorized(function (User $user) {
 
 User::revoked(function (User $user) {
     // ID closed access: tokens are already deleted, $user->artaidDenial() holds the reason
+});
+
+User::synced(function (User $user) {
+    // data from ID was applied: on sign-in (before registred/authorized), by a notification or artaid:refresh;
+    // companies are already up to date
 });
 ```
 
@@ -333,6 +370,8 @@ $user->artaidAccount?->roles;               // user's roles in ID at the last si
 $user->artaidAvatar();                      // absolute http(s) URL of the ID avatar at the last sign-in, or null
 $user->artaidAvatarThumbhash();             // base64 ThumbHash of that avatar for a blurred placeholder, or null
 User::whereArtaidId($uuid)->first();        // find a user by ID account UUID
+$user->artaidCompanyIds();                  // UUIDs of the ID companies the user owns or works in
+User::inArtaidCompanies($ids);              // scope: users of these companies
 $user->isAdmin();                           // value of the `admin` column
 ```
 

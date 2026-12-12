@@ -16,6 +16,14 @@ class ArtaidClient
 		return $this->request()->post('/api/v1/sso/exchange', ['code' => $code]);
 	}
 
+	/**
+	 * Свежие данные пользователя, который входил на сайт: { user: { ...профиль, companies, access } }; 404 для остальных.
+	 */
+	public function user(string $artaidId): Response
+	{
+		return $this->request()->get('/api/v1/sso/users/'.rawurlencode($artaidId));
+	}
+
 	public function updateUser(string $artaidId, array $attributes): Response
 	{
 		return $this->request()->patch('/api/v1/sso/users/'.rawurlencode($artaidId), $attributes);

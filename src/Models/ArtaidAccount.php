@@ -4,6 +4,7 @@ namespace Artaskynet\Id\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 
 /**
  * Связь локального пользователя сайта с учёткой в ARTA SKYnet ID.
@@ -39,5 +40,15 @@ class ArtaidAccount extends Model
 	public function user(): BelongsTo
 	{
 		return $this->belongsTo(config('auth.providers.users.model'));
+	}
+
+	/**
+	 * Компании ID, которыми пользователь владеет или в которых работает, с его ролью и должностью.
+	 */
+	public function companies(): BelongsToMany
+	{
+		return $this->belongsToMany(ArtaidCompany::class, 'artaid_company_members')
+			->withPivot(['role', 'position'])
+			->withTimestamps();
 	}
 }

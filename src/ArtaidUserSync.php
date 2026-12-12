@@ -3,6 +3,7 @@
 namespace Artaskynet\Id;
 
 use Artaskynet\Id\Models\ArtaidAccount;
+use Artaskynet\Id\Models\ArtaidCompany;
 use Closure;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
@@ -24,6 +25,20 @@ class ArtaidUserSync
 	public static function valid(mixed $remote): bool
 	{
 		return is_array($remote) && is_string($remote['id'] ?? null) && is_string($remote['email'] ?? null);
+	}
+
+	/**
+	 * Причина закрытого доступа из поля access данных ID или null. Без явного allowed: true доступ считается закрытым.
+	 */
+	public static function denial(mixed $access): ?string
+	{
+		if (is_array($access) && ($access['allowed'] ?? null) === true) {
+			return null;
+		}
+
+		$reason = is_array($access) ? ($access['reason'] ?? null) : null;
+
+		return is_string($reason) && $reason !== '' ? $reason : 'Вход на сайт для вашей учётной записи закрыт в ARTA SKYnet ID.';
 	}
 
 	/**
@@ -173,7 +188,7 @@ class ArtaidUserSync
 		// Данные пришли из ID: обратно их отправлять не нужно.
 		$user::withoutArtaidPush(fn () => $user->save());
 
-		$avatar = $this->avatarUrl($remote['avatar'] ?? null);
+		$avatar = $this->imageUrl($remote['avatar'] ?? null);
 		$attributes = [
 			'artaid_id' => $remote['id'],
 			'roles' => $remote['roles'] ?? null,
@@ -192,15 +207,59 @@ class ArtaidUserSync
 			$attributes['name'] = $remote['name'];
 		}
 
+		$account = $user->artaidAccount()->updateOrCreate([], $attributes);
+		if (array_key_exists('companies', $remote) && is_array($remote['companies'])) {
+			$this->syncCompanies($account, $remote['companies']);
+		}
+
 		// Ответ сериализует пользователя: связь должна отражать только что сохранённые данные.
-		$user->setRelation('artaidAccount', $user->artaidAccount()->updateOrCreate([], $attributes));
+		$user->setRelation('artaidAccount', $account);
+
+		DB::afterCommit(fn () => $user->fireSyncedEvent());
 	}
 
 	/**
-	 * Ссылка на аватарку из ID, если это абсолютный http(s)-адрес: её выводят в src картинки
-	 * на сайте, поэтому другие схемы (javascript:, data:) и относительные пути отбрасываются.
+	 * Заменяет компании учётки теми, что прислал ID, и обновляет данные каждой: их присылают все её сотрудники.
+	 * Записи без UUID или названия пропускаются.
 	 */
-	private function avatarUrl(mixed $url): ?string
+	private function syncCompanies(ArtaidAccount $account, array $companies): void
+	{
+		$roles = [ArtaidCompany::ROLE_OWNER, ArtaidCompany::ROLE_ADMIN, ArtaidCompany::ROLE_EMPLOYEE];
+		$members = [];
+
+		foreach ($companies as $company) {
+			if (! is_array($company) || ! $this->uuid($company['id'] ?? null) || ! is_string($company['name'] ?? null)) {
+				continue;
+			}
+
+			ArtaidCompany::updateOrCreate(['id' => $company['id']], [
+				'name' => Str::limit($company['name'], 250, ''),
+				'legal_form' => is_string($company['legal_form'] ?? null) ? Str::limit($company['legal_form'], 250, '') : null,
+				'logo' => $this->imageUrl($company['logo'] ?? null),
+				'owner_artaid_id' => $this->uuid($company['owner_id'] ?? null) ? $company['owner_id'] : null,
+			]);
+
+			$position = $company['position'] ?? null;
+			$members[$company['id']] = [
+				'role' => in_array($company['role'] ?? null, $roles, true) ? $company['role'] : ArtaidCompany::ROLE_EMPLOYEE,
+				'position' => is_array($position) && is_string($position['name'] ?? null) ? Str::limit($position['name'], 250, '') : null,
+			];
+		}
+
+		$account->companies()->sync($members);
+		$account->unsetRelation('companies');
+	}
+
+	private function uuid(mixed $value): bool
+	{
+		return is_string($value) && Str::isUuid($value);
+	}
+
+	/**
+	 * Ссылка на картинку из ID (аватарку, логотип компании), если это абсолютный http(s)-адрес: её выводят в src
+	 * картинки на сайте, поэтому другие схемы (javascript:, data:) и относительные пути отбрасываются.
+	 */
+	private function imageUrl(mixed $url): ?string
 	{
 		if (! is_string($url) || strlen($url) > 2048 || ! filter_var($url, FILTER_VALIDATE_URL)) {
 			return null;

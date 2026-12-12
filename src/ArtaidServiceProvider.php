@@ -17,6 +17,8 @@ class ArtaidServiceProvider extends ServiceProvider
 		$this->loadMigrationsFrom(__DIR__.'/../database/migrations');
 
 		if ($this->app->runningInConsole()) {
+			$this->commands([ArtaidRefreshCommand::class]);
+
 			// php artisan vendor:publish --tag=artaid-config
 			$this->publishes([
 				__DIR__.'/../config/artaid.php' => config_path('artaid.php'),

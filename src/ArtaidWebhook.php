@@ -31,7 +31,7 @@ class ArtaidWebhook extends Controller
 		}
 
 		try {
-			$user = $sync->update($remote, $this->denial($remote['access'] ?? null));
+			$user = $sync->update($remote, ArtaidUserSync::denial($remote['access'] ?? null));
 		} catch (ConflictHttpException $exception) {
 			return response()->json(['message' => $exception->getMessage()], 409);
 		}
@@ -53,19 +53,5 @@ class ArtaidWebhook extends Controller
 		$expected = hash_hmac('sha256', $match[1].'.'.$request->getContent(), hash('sha256', $key));
 
 		return hash_equals($expected, $match[2]);
-	}
-
-	/**
-	 * Причина закрытого доступа или null. Без явного allowed: true доступ считается закрытым.
-	 */
-	private function denial(mixed $access): ?string
-	{
-		if (is_array($access) && ($access['allowed'] ?? null) === true) {
-			return null;
-		}
-
-		$reason = is_array($access) ? ($access['reason'] ?? null) : null;
-
-		return is_string($reason) && $reason !== '' ? $reason : 'Вход на сайт для вашей учётной записи закрыт в ARTA SKYnet ID.';
 	}
 }
