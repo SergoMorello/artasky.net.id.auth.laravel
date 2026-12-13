@@ -34,6 +34,16 @@ class ArtaidServiceProvider extends ServiceProvider
 			->post(config('artaid.route', '/auth'), [Artaid::class, 'auth'])
 			->name('artaid.auth');
 
+		// Профиль и компании вошедшего пользователя для виджета: сайт передаёт запросы в ID со своим ключом.
+		if ($account = config('artaid.account.route')) {
+			Route::middleware(config('artaid.account.middleware', []))->prefix($account)->name('artaid.account.')->group(function () {
+				Route::get('/', [ArtaidAccountController::class, 'show'])->name('show');
+				Route::patch('/', [ArtaidAccountController::class, 'update'])->name('update');
+				Route::post('/companies', [ArtaidAccountController::class, 'storeCompany'])->middleware('throttle:10,1')->name('companies.store');
+				Route::get('/companies/lookup', [ArtaidAccountController::class, 'lookup'])->middleware('throttle:20,1')->name('companies.lookup');
+			});
+		}
+
 		// Служебные уведомления ID. Без web: запрос приходит от сервера ID и проверяется подписью, а не CSRF.
 		if ($webhook = config('artaid.webhook.route')) {
 			Route::middleware(config('artaid.webhook.middleware', []))

@@ -4,11 +4,13 @@ namespace Artaskynet\Id;
 
 use Artaskynet\Id\Jobs\PushUserToArtaid;
 use Artaskynet\Id\Models\ArtaidAccount;
+use Artaskynet\Id\Models\ArtaidCompany;
 use Closure;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\MassAssignmentException;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Notifications\Notifiable;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Validator;
@@ -288,6 +290,52 @@ trait hasArtaId
 	public function artaidCompanyIds(): array
 	{
 		return $this->artaidAccount?->companies()->pluck('artaid_companies.id')->all() ?? [];
+	}
+
+	/**
+	 * Создаёт в ID компанию, которой будет владеть пользователь. Она уходит на проверку администраторам ID,
+	 * но сразу появляется у пользователя со статусом pending: ответ ID применяется как уведомление.
+	 *
+	 * @param  array<string, mixed>  $attributes  поля из ArtaidCompany::DETAILS; остальные не отправляются
+	 *
+	 * @throws ValidationException ID не принял данные, пользователь не связан с ID или ID недоступен
+	 */
+	public function createArtaidCompany(array $attributes): ArtaidCompany
+	{
+		$artaidId = $this->artaidId();
+		if (! $artaidId) {
+			throw ValidationException::withMessages(['artaid' => 'Пользователь не связан с учётной записью ARTA SKYnet ID.']);
+		}
+
+		try {
+			$response = app(ArtaidClient::class)->createCompany($artaidId, Arr::only($attributes, ArtaidCompany::DETAILS));
+		} catch (ConnectionException $exception) {
+			report($exception);
+			throw ValidationException::withMessages(['artaid' => 'ARTA SKYnet ID не отвечает. Попробуйте позже.']);
+		}
+
+		if ($response->status() === 422) {
+			$errors = $response->json('errors');
+			throw ValidationException::withMessages(is_array($errors) && $errors ? $errors : ['artaid' => (string) $response->json('message')]);
+		}
+		if (in_array($response->status(), [403, 404], true)) {
+			$message = $response->status() === 403 ? $response->json('message') : null;
+			throw ValidationException::withMessages(['artaid' => is_string($message) && $message !== ''
+				? $message
+				: 'Чтобы добавить компанию, выйдите и войдите снова через ARTA SKYnet ID.']);
+		}
+
+		$remote = $response->json('user');
+		$companyId = $response->json('company.id');
+		if (! $response->successful() || ! ArtaidUserSync::valid($remote) || ! is_string($companyId)) {
+			report(new RuntimeException('ARTA SKYnet ID не создал компанию: HTTP '.$response->status()));
+			throw ValidationException::withMessages(['artaid' => 'ARTA SKYnet ID не ответил. Попробуйте позже.']);
+		}
+
+		app(ArtaidUserSync::class)->update($remote, ArtaidUserSync::denial($remote['access'] ?? null));
+		$this->unsetRelation('artaidAccount');
+
+		return ArtaidCompany::findOrFail($companyId);
 	}
 
 	public static function registred(Closure $callback): void

@@ -19,6 +19,9 @@ use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
  */
 class ArtaidUserSync
 {
+	/** Номера из реквизитов компании: столбцы под них короче. */
+	private const SHORT_DETAILS = ['inn', 'kpp', 'ogrn', 'bik', 'bank_account', 'correspondent_account'];
+
 	/**
 	 * Данные пользователя из ID пригодны для синхронизации.
 	 */
@@ -232,11 +235,19 @@ class ArtaidUserSync
 				continue;
 			}
 
+			$details = [];
+			foreach (ArtaidCompany::DETAILS as $field) {
+				$details[$field] = $this->text($company[$field] ?? null, in_array($field, self::SHORT_DETAILS, true) ? 32 : 250);
+			}
+			$status = $company['status'] ?? null;
 			ArtaidCompany::updateOrCreate(['id' => $company['id']], [
+				...$details,
 				'name' => Str::limit($company['name'], 250, ''),
-				'legal_form' => is_string($company['legal_form'] ?? null) ? Str::limit($company['legal_form'], 250, '') : null,
 				'logo' => $this->imageUrl($company['logo'] ?? null),
 				'owner_artaid_id' => $this->uuid($company['owner_id'] ?? null) ? $company['owner_id'] : null,
+				// Старый ID статус не присылал: он отдавал только подтверждённые компании.
+				'status' => in_array($status, ArtaidCompany::STATUSES, true) ? $status : ArtaidCompany::STATUS_APPROVED,
+				'rejection_reason' => $this->text($company['rejection_reason'] ?? null, 1000),
 			]);
 
 			$position = $company['position'] ?? null;
@@ -248,6 +259,14 @@ class ArtaidUserSync
 
 		$account->companies()->sync($members);
 		$account->unsetRelation('companies');
+	}
+
+	/**
+	 * Строка из ID, обрезанная по длине столбца, или null для пустого и не строкового значения.
+	 */
+	private function text(mixed $value, int $limit): ?string
+	{
+		return is_string($value) && $value !== '' ? Str::limit($value, $limit, '') : null;
 	}
 
 	private function uuid(mixed $value): bool

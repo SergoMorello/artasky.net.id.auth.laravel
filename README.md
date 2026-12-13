@@ -52,6 +52,7 @@ ARTAID_SERVICE_KEY=sk_...
 | `ARTAID_PUSH`        | `true`                   | Send local changes to editable fields back to ID.                        |
 | `ARTAID_GUARD`       | `web`                    | Guard used for the session sign-in when the request has a session.       |
 | `ARTAID_TOKEN_TTL`   | `43200` (30 days)        | Lifetime of issued tokens in minutes; empty for tokens that never expire. |
+| `ARTAID_ACCOUNT_ROUTE` | `/artaid/account`      | Prefix of the profile and company routes used by the widget; empty to turn them off. |
 
 The service key is shown once when the site is added in ID. Issue a new one from the site card
 ("Issue new key") or with `php artisan sites:key {site}` on the ID server.
@@ -271,10 +272,12 @@ not served at the site URL registered in ID, proxy `/artaid/webhook` to it.
 ## Companies
 
 ID sends the companies a user owns or works in with the user's data: on sign-in and in every notification
-(ID also notifies the sites of a company's people when the company or its staff change). The package keeps them in
-two tables of its own:
+(ID also notifies the sites of a company's people when the company or its staff change). An owner gets their own
+companies in any review status; an employee gets only approved ones. The package keeps them in two tables of its own:
 
-- `artaid_companies` — one row per company, keyed by its UUID in ID (`name`, `legal_form`, `logo`, `owner_artaid_id`);
+- `artaid_companies` — one row per company, keyed by its UUID in ID: `name`, `legal_form`, `logo`, `owner_artaid_id`,
+  `status` (`pending`, `approved`, `rejected`) with `rejection_reason`, and the details: `website`, `phone`, `inn`,
+  `kpp`, `ogrn`, `legal_address`, `bank_name`, `bik`, `bank_account`, `correspondent_account`;
 - `artaid_company_members` — which linked account is in which company, with `role` (`owner`, `admin`, `employee`)
   and `position` (its name in ID, null for the owner).
 
@@ -286,6 +289,38 @@ $user->artaidCompanyIds();                                  // UUIDs of the user
 $user->artaidAccount->companies;                            // ArtaidCompany models, with pivot->role and pivot->position
 User::inArtaidCompanies($user->artaidCompanyIds())->get();  // everyone on the site from the same companies
 ```
+
+### Adding a company from the site
+
+A user who signed in through ID can add a company from the site. ID creates it with the user as the owner and sends
+it to review by ID administrators; until then it comes back with `status = pending`:
+
+```php
+$company = $user->createArtaidCompany($request->only(ArtaidCompany::DETAILS));
+$company->isPending();   // true until an ID administrator approves or rejects it
+```
+
+The fields ID requires depend on the owner's region: in Russia `legal_form` is required (`ООО`, `АО`, `ПАО`, `ИП`,
+`Самозанятый`, `Другая форма`) and the numbers must have the right length for it. ID's validation errors are thrown
+as a `ValidationException` with the same field names, so a form gets them as usual. A logo is uploaded in ID itself.
+When the decision is made, ID notifies the site and the company's status changes.
+
+### Profile and companies in the widget
+
+The widget can show a signed-in user their ID profile and a form for a new company (`ArtaId.profile()` and
+`ArtaId.company()` in `id.artasky.net.form`). It talks to the site, never to ID: the package registers these routes
+under `artaid.account.route` with `auth:sanctum`, and the site forwards the requests to ID with its service key.
+
+| Route                                       | Does                                                                    |
+|---------------------------------------------|-------------------------------------------------------------------------|
+| `GET /artaid/account`                       | `{ user, editable, companies }` for the widget                          |
+| `PATCH /artaid/account`                     | Saves `name`, `last_name`, `middle_name`, `phone` (only `artaid.editable` ones) through the model, so they reach ID as usual |
+| `POST /artaid/account/companies`            | `createArtaidCompany()`; 201 with `company` and the fresh account       |
+| `GET /artaid/account/companies/lookup?inn=` | Company details by INN from ID: 404 not found, 503 lookup unavailable  |
+
+The widget sends the sign-in token (`Authorization: Bearer …`), so pass it the token you got from `/auth`.
+INN lookup providers (DaData, Checko, API-ФНС) are configured by ID administrators in `/admin/company-lookup-providers`;
+the site needs no keys of its own.
 
 ### Refreshing users from ID
 
