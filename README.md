@@ -10,7 +10,8 @@ The package:
 - registers a signed `POST /artaid/webhook` route: ID notifies the site when a user's access, roles or data
   change, and the package updates the local copy and revokes tokens when access is closed;
 - links local users to ID accounts through its own `artaid_accounts` table, leaving `users` untouched;
-- sends changes to editable fields (name, phone, …) back to ID through a queued job.
+- forwards profile and company changes from the widget to ID together with the user's own key: the site
+  service key alone cannot change users.
 
 ## Requirements
 
@@ -49,7 +50,6 @@ ARTAID_SERVICE_KEY=sk_...
 | `ARTAID_SITE_ID`     | —                        | Site UUID from the site card in ID. Pass it to the frontend widget.      |
 | `ARTAID_SERVICE_KEY` | —                        | Site service key (`sk_…`). **Server-side only**, never expose it.        |
 | `ARTAID_ROUTE`       | `/auth`                  | Route the frontend posts the code to.                                    |
-| `ARTAID_PUSH`        | `true`                   | Send local changes to editable fields back to ID.                        |
 | `ARTAID_GUARD`       | `web`                    | Guard used for the session sign-in when the request has a session.       |
 | `ARTAID_TOKEN_TTL`   | `43200` (30 days)        | Lifetime of issued tokens in minutes; empty for tokens that never expire. |
 | `ARTAID_ACCOUNT_ROUTE` | `/artaid/account`      | Prefix of the profile and company routes used by the widget; empty to turn them off. |
@@ -87,10 +87,9 @@ This creates `config/artaid.php`. Options:
 
   Every mapped column must exist in your `users` table. The `last_name`, `middle_name` and `phone` fields
   are stored as `surname`, `patronymic` and `phone` in `artaid_accounts`. The name is also copied to
-  `artaid_accounts.name`, so that table holds every user field from ID; the copy follows both sync from ID
-  and edits of the name on the site.
-- `editable` — ID fields the site may change itself. Email, password and roles can only be changed in ID.
-- `push` — enable or disable sending changes back to ID.
+  `artaid_accounts.name`, so that table holds every user field from ID.
+- `editable` — profile fields (`name`, `last_name`, `middle_name`, `phone`) the user may change from this site.
+  Email, password and roles can only be changed in ID.
 - `timeout` — HTTP timeout for requests to ID, in seconds.
 
 ### Publishing the migration
@@ -290,37 +289,38 @@ $user->artaidAccount->companies;                            // ArtaidCompany mod
 User::inArtaidCompanies($user->artaidCompanyIds())->get();  // everyone on the site from the same companies
 ```
 
-### Adding a company from the site
-
-A user who signed in through ID can add a company from the site. ID creates it with the user as the owner and sends
-it to review by ID administrators; until then it comes back with `status = pending`:
-
-```php
-$company = $user->createArtaidCompany($request->only(ArtaidCompany::DETAILS));
-$company->isPending();   // true until an ID administrator approves or rejects it
-```
-
-The fields ID requires depend on the owner's region: in Russia `legal_form` is required (`ООО`, `АО`, `ПАО`, `ИП`,
-`Самозанятый`, `Другая форма`) and the numbers must have the right length for it. ID's validation errors are thrown
-as a `ValidationException` with the same field names, so a form gets them as usual. A logo is uploaded in ID itself.
-When the decision is made, ID notifies the site and the company's status changes.
-
 ### Profile and companies in the widget
 
-The widget can show a signed-in user their ID profile and a form for a new company (`ArtaId.profile()` and
-`ArtaId.company()` in `id.artasky.net.form`). It talks to the site, never to ID: the package registers these routes
-under `artaid.account.route` with `auth:sanctum`, and the site forwards the requests to ID with its service key.
+The widget shows a signed-in user their ID profile and a form for a new company (`ArtaId.profile()` and
+`ArtaId.company()` in `id.artasky.net.form`). It talks to the site; the package registers these routes under
+`artaid.account.route` with `auth:sanctum`, and the site forwards the requests to ID with its service key.
+
+Changing a user needs one more key. On sign-in ID gives the widget a key of that user for this site (`us_…`);
+the widget keeps it encrypted in the browser and sends it with every request as `X-Artaid-Session`. The site
+passes it on to ID and never stores it. Without it, or with an expired or revoked key, ID refuses the change and
+the site answers `403 { reason: "session" }`: the widget asks for the ID password, gets a new key and retries.
+The key lives 30 days and is revoked earlier when the user changes the password, signs out on the site
+(`ArtaId.logout()`) or signs out of the site in the ID cabinet.
 
 | Route                                       | Does                                                                    |
 |---------------------------------------------|-------------------------------------------------------------------------|
-| `GET /artaid/account`                       | `{ user, editable, companies }` for the widget                          |
-| `PATCH /artaid/account`                     | Saves `name`, `last_name`, `middle_name`, `phone` (only `artaid.editable` ones) through the model, so they reach ID as usual |
+| `GET /artaid/account`                       | `{ user, editable, companies }` for the widget; no user key needed. `user.region` is the ID region code (`RU`, `US`…): the widget masks the phone by it, `null` means international input |
+| `PATCH /artaid/account`                     | `updateArtaidProfile()`: `name`, `last_name`, `middle_name`, `phone` (only `artaid.editable` ones) |
+| `POST /artaid/account/avatar`               | `updateArtaidAvatar()`: multipart `avatar` (JPEG, PNG or WebP, up to 2 MB and 2400 px) |
 | `POST /artaid/account/companies`            | `createArtaidCompany()`; 201 with `company` and the fresh account       |
 | `GET /artaid/account/companies/lookup?inn=` | Company details by INN from ID: 404 not found, 503 lookup unavailable  |
+| `DELETE /artaid/account/session`            | Sign-out on the site: the user key stops working in ID; always 204      |
 
-The widget sends the sign-in token (`Authorization: Bearer …`), so pass it the token you got from `/auth`.
-INN lookup providers (DaData, Checko, API-ФНС) are configured by ID administrators in `/admin/company-lookup-providers`;
-the site needs no keys of its own.
+ID's answer is applied to the local copy at once, and the other sites of the user get it as a notification.
+A company added this way comes back with `status = pending` until an ID administrator reviews it.
+
+Your own forms can do the same with the key the widget sends (`ArtaidSessionRequired` renders the 403 answer):
+
+```php
+$session = (string) $request->header(ArtaidClient::SESSION_HEADER);
+$user->updateArtaidProfile(['phone' => '+7 900 000-00-00'], $session);
+$company = $user->createArtaidCompany($request->only(ArtaidCompany::DETAILS), $session);
+```
 
 ### Refreshing users from ID
 
@@ -359,41 +359,15 @@ User::synced(function (User $user) {
 });
 ```
 
-## Syncing changes back to ID
+## Fields owned by ID
 
-Use the usual Eloquent model methods on a user linked to ID:
+On a user linked to ID, the `artaid.attributes` columns (email, name, admin) and the profile fields
+(`surname`/`last_name`, `patronymic`/`middle_name`, `phone`) are read-only locally: writing them throws a
+`LogicException`. They change in ID (the widget, `updateArtaidProfile()` or the ID cabinet) and arrive with the
+answer, sign-ins and notifications. Read them as usual: `$user->surname`, `$user->patronymic`, `$user->phone`.
+Add these names to `$appends` if they should be serialized and the local table has no such columns.
 
-```php
-$user->update([
-    'surname' => 'Иванова',
-    'patronymic' => 'Сергеевна',
-    'phone' => '+7 900 000-00-00',
-]);
-
-$user->phone = null;
-$user->save();
-```
-
-`last_name` and `middle_name` are also accepted as input aliases. Pass `null` to clear a field.
-Read the current values as `$user->surname`, `$user->patronymic` and `$user->phone`. Add these
-names to the model's `$appends` if they should be serialized and the local table has no such columns.
-Use a model instance for writes so Eloquent calls the trait. Query-builder updates bypass the model.
-
-After commit, `Artaskynet\Id\Jobs\PushUserToArtaid` sends the current values of the changed fields
-to ID. The trait validates profile fields before writing and requires a linked account.
-
-- A queue worker must be running (`php artisan queue:work`) unless you use the `sync` driver.
-- The job retries up to 5 times with backoff on server or network errors.
-- If ID rejects the change (4xx), it is logged and not retried; the local copy is realigned on the next sign-in
-  or notification from ID.
-
-To save changes without sending them to ID:
-
-```php
-User::withoutArtaidPush(fn () => $user->update(['phone' => $phone]));
-```
-
-To turn pushing off entirely, set `ARTAID_PUSH=false`.
+Users who never signed in through ID keep their old `users` columns and can be edited as before.
 
 ## Helpers
 

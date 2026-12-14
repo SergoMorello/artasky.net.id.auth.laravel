@@ -188,8 +188,8 @@ class ArtaidUserSync
 			$user->setAttribute('password', Hash::make(Str::random(64)));
 		}
 
-		// Данные пришли из ID: обратно их отправлять не нужно.
-		$user::withoutArtaidPush(fn () => $user->save());
+		// Данные пришли из ID: защита полей ID на эту запись не распространяется.
+		$user::asArtaidSync(fn () => $user->save());
 
 		$avatar = $this->imageUrl($remote['avatar'] ?? null);
 		$attributes = [
@@ -208,6 +208,9 @@ class ArtaidUserSync
 		}
 		if (array_key_exists('name', $remote)) {
 			$attributes['name'] = $remote['name'];
+		}
+		if (array_key_exists('region', $remote)) {
+			$attributes['region'] = is_string($remote['region']) && $remote['region'] !== '' ? Str::limit($remote['region'], 8, '') : null;
 		}
 
 		$account = $user->artaidAccount()->updateOrCreate([], $attributes);

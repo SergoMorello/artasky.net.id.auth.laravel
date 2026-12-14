@@ -28,7 +28,7 @@ class ArtaidAccount extends Model
 
 	protected $fillable = [
 		'artaid_id', 'roles', 'name', 'avatar', 'avatar_thumbhash', 'surname', 'patronymic', 'phone',
-		'denied_reason', 'version', 'synced_at',
+		'region', 'denied_reason', 'version', 'synced_at',
 	];
 
 	protected $casts = [

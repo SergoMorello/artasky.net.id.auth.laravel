@@ -2,7 +2,6 @@
 
 namespace Artaskynet\Id;
 
-use Artaskynet\Id\Jobs\PushUserToArtaid;
 use Artaskynet\Id\Models\ArtaidAccount;
 use Artaskynet\Id\Models\ArtaidCompany;
 use Closure;
@@ -11,38 +10,42 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\MassAssignmentException;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\Response;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Notifications\Notifiable;
 use Illuminate\Support\Arr;
-use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 use Laravel\Sanctum\HasApiTokens;
+use LogicException;
 use RuntimeException;
 
 trait hasArtaId
 {
     use HasFactory, Notifiable, HasApiTokens;
 
-	protected array $artaidProfileChanges = [];
-
 	/**
-	 * Пока true, изменения не отправляются в ID: так пакет сохраняет данные, пришедшие из ID.
+	 * Пока true, пакет сам записывает данные, пришедшие из ID: защита полей ID не срабатывает.
 	 */
-	protected static bool $artaidPushPaused = false;
+	protected static bool $artaidSyncing = false;
 
 	// Имена boot/initialize должны повторять имя трейта с учётом регистра (hasArtaId):
 	// с Laravel 12 Model::bootTraits() сравнивает их строго.
 	public static function boothasArtaId(): void
 	{
+		// Данные учётки ID меняются только в ID: из виджета (ArtaId.profile) или в кабинете ID.
+		// Сайт получает их при входе и в уведомлениях, а своя правка разошлась бы с ID при следующей синхронизации.
+		static::saving(function (self $user) {
+			$columns = array_values(array_intersect(config('artaid.attributes', []), array_keys($user->getDirty())));
+			if ($columns && ! static::$artaidSyncing && $user->exists && $user->artaidAccount()->exists()) {
+				throw new LogicException(static::artaidManagedMessage($columns));
+			}
+		});
+
 		static::updated(function (self $user) {
-			// Копия имени в artaid_accounts следует за правкой имени на сайте.
+			// Копия имени в artaid_accounts следует за именем из ID.
 			$name = config('artaid.attributes.name');
 			if ($name && $user->wasChanged($name)) {
 				$user->artaidAccount()->update(['name' => $user->getAttribute($name)]);
-			}
-
-			$fields = array_keys(array_intersect(static::artaidEditableColumns(), array_keys($user->getChanges())));
-			if ($fields && ! static::$artaidPushPaused && config('artaid.push', true) && $user->artaidAccount()->exists()) {
-				PushUserToArtaid::dispatch($user->withoutRelations(), $fields);
 			}
 		});
 	}
@@ -58,48 +61,29 @@ trait hasArtaId
     }
 
 	/**
-	 * Выполняет $callback, не отправляя изменения пользователей в ID.
+	 * Выполняет $callback как запись данных из ID: так пакет сохраняет то, что пришло при входе и в уведомлениях.
 	 */
-	public static function withoutArtaidPush(Closure $callback): mixed
+	public static function asArtaidSync(Closure $callback): mixed
 	{
-		$paused = static::$artaidPushPaused;
-		static::$artaidPushPaused = true;
+		$syncing = static::$artaidSyncing;
+		static::$artaidSyncing = true;
 
 		try {
 			return $callback();
 		} finally {
-			static::$artaidPushPaused = $paused;
+			static::$artaidSyncing = $syncing;
 		}
 	}
 
-	/**
-	 * Поля ID => колонки users, которые сайт может менять сам.
-	 */
-	public static function artaidEditableColumns(): array
+	protected static function artaidManagedMessage(array $fields): string
 	{
-		return array_intersect_key(
-			array_diff_key(config('artaid.attributes', []), ArtaidAccount::PROFILE_COLUMNS),
-			array_flip(config('artaid.editable', []))
-		);
+		return 'Поля '.implode(', ', $fields).' пользователя, связанного с ARTA SKYnet ID, меняются только в ID: '
+			.'в виджете (ArtaId.profile()) или методами updateArtaidProfile() и updateArtaidAvatar() с ключом пользователя.';
 	}
 
 	/**
-	 * Текущие значения редактируемых полей в формате ID.
-	 */
-	public function artaidPayload(): array
-	{
-		$payload = array_map(fn (string $column) => $this->getAttribute($column), static::artaidEditableColumns());
-
-		foreach (Arr::only(ArtaidAccount::PROFILE_COLUMNS, config('artaid.editable', [])) as $field => $column) {
-			$payload[$field] = $this->artaidAccount?->getAttribute($column);
-		}
-
-		return $payload;
-	}
-
-	/**
-	 * Поля профиля хранятся не в users, поэтому стандартная проверка $guarded (по колонкам таблицы)
-	 * их отбросила бы. Здесь они проходят ту же проверку $fillable/$guarded по имени поля.
+	 * Фамилия, отчество и телефон хранятся не в users, поэтому стандартная проверка $guarded (по колонкам таблицы)
+	 * их отбросила бы. Здесь они проходят ту же проверку $fillable/$guarded по имени поля и попадают в setAttribute.
 	 */
 	public function fill(array $attributes)
 	{
@@ -130,6 +114,10 @@ trait hasArtaId
 		return $this->getFillable() === [] && $guarded !== ['*'] && ! in_array($field, $guarded, true);
 	}
 
+	/**
+	 * Фамилия, отчество и телефон связанного с ID пользователя принадлежат ID: запись бросает LogicException.
+	 * У пользователя без ID они пишутся в прежние колонки users (surname, patronymic, phone).
+	 */
 	public function setAttribute($key, $value)
 	{
 		$field = isset(ArtaidAccount::PROFILE_COLUMNS[$key])
@@ -140,54 +128,14 @@ trait hasArtaId
 			return parent::setAttribute($key, $value);
 		}
 
-		$this->artaidProfileChanges[$field] = $value;
-
-		return $this;
-	}
-
-	public function save(array $options = [])
-	{
-		if ($this->artaidProfileChanges === []) {
-			return parent::save($options);
+		if ($this->exists && $this->artaidAccount) {
+			if ($this->artaidAccount->getAttribute(ArtaidAccount::PROFILE_COLUMNS[$field]) === $value) {
+				return $this;
+			}
+			throw new LogicException(static::artaidManagedMessage([$field]));
 		}
 
-		$rules = [
-			'last_name' => ['nullable', 'string', 'max:255'],
-			'middle_name' => ['nullable', 'string', 'max:255'],
-			'phone' => ['nullable', 'string', 'max:64'],
-		];
-		foreach (array_diff(array_keys($rules), config('artaid.editable', [])) as $field) {
-			$rules[$field] = ['missing'];
-		}
-		$data = Validator::make($this->artaidProfileChanges, $rules)->validate();
-
-		return $this->getConnection()->transaction(function () use ($options, $data) {
-			$account = $this->artaidAccount()->lockForUpdate()->first();
-			if (! $account) {
-				throw ValidationException::withMessages(['artaid' => 'Пользователь не связан с учётной записью ARTA SKYnet ID.']);
-			}
-
-			if (! parent::save($options)) {
-				return false;
-			}
-
-			foreach ($data as $field => $value) {
-				$account->setAttribute(ArtaidAccount::PROFILE_COLUMNS[$field], $value);
-			}
-
-			$fields = array_keys(array_intersect(ArtaidAccount::PROFILE_COLUMNS, array_keys($account->getDirty())));
-			if ($fields && ! $account->save()) {
-				throw new RuntimeException('Не удалось сохранить профиль ARTA SKYnet ID.');
-			}
-			$this->setRelation('artaidAccount', $account);
-			$this->artaidProfileChanges = [];
-
-			if ($fields && static::getEventDispatcher() && ! static::$artaidPushPaused && config('artaid.push', true)) {
-				PushUserToArtaid::dispatch($this->withoutRelations(), $fields);
-			}
-
-			return true;
-		});
+		return parent::setAttribute(ArtaidAccount::PROFILE_COLUMNS[$field], $value);
 	}
 
 	public function getSurnameAttribute(?string $value): mixed
@@ -207,10 +155,6 @@ trait hasArtaId
 
 	protected function artaidProfileValue(string $field, ?string $legacy): mixed
 	{
-		if (array_key_exists($field, $this->artaidProfileChanges)) {
-			return $this->artaidProfileChanges[$field];
-		}
-
 		return $this->artaidAccount
 			? $this->artaidAccount->getAttribute(ArtaidAccount::PROFILE_COLUMNS[$field])
 			: $legacy;
@@ -293,14 +237,68 @@ trait hasArtaId
 	}
 
 	/**
+	 * Меняет профиль пользователя в ID: name, last_name, middle_name, phone (из artaid.editable). ID применяет правку,
+	 * а его ответ сразу ложится в локальную копию, как уведомление.
+	 *
+	 * @param  string  $session  ключ пользователя из виджета (заголовок X-Artaid-Session запроса виджета)
+	 *
+	 * @throws ArtaidSessionRequired ID не принял ключ пользователя: виджет спросит пароль
+	 * @throws ValidationException ID не принял данные, пользователь не связан с ID или ID недоступен
+	 */
+	public function updateArtaidProfile(array $attributes, string $session): void
+	{
+		$attributes = Arr::only($attributes, array_intersect(['name', 'last_name', 'middle_name', 'phone'], config('artaid.editable', [])));
+		$this->sendToArtaid(
+			fn (ArtaidClient $client, string $artaidId) => $client->updateUser($artaidId, $attributes, $session),
+			'Чтобы изменить профиль, выйдите и войдите снова через ARTA SKYnet ID.',
+		);
+	}
+
+	/**
 	 * Создаёт в ID компанию, которой будет владеть пользователь. Она уходит на проверку администраторам ID,
 	 * но сразу появляется у пользователя со статусом pending: ответ ID применяется как уведомление.
 	 *
 	 * @param  array<string, mixed>  $attributes  поля из ArtaidCompany::DETAILS; остальные не отправляются
+	 * @param  string  $session  ключ пользователя из виджета
 	 *
+	 * @throws ArtaidSessionRequired ID не принял ключ пользователя
 	 * @throws ValidationException ID не принял данные, пользователь не связан с ID или ID недоступен
 	 */
-	public function createArtaidCompany(array $attributes): ArtaidCompany
+	public function createArtaidCompany(array $attributes, string $session): ArtaidCompany
+	{
+		$response = $this->sendToArtaid(
+			fn (ArtaidClient $client, string $artaidId) => $client->createCompany($artaidId, Arr::only($attributes, ArtaidCompany::DETAILS), $session),
+			'Чтобы добавить компанию, выйдите и войдите снова через ARTA SKYnet ID.',
+		);
+		$companyId = $response->json('company.id');
+		if (! is_string($companyId)) {
+			report(new RuntimeException('ARTA SKYnet ID не вернул созданную компанию.'));
+			throw ValidationException::withMessages(['artaid' => 'ARTA SKYnet ID не ответил. Попробуйте позже.']);
+		}
+
+		return ArtaidCompany::findOrFail($companyId);
+	}
+
+	/**
+	 * Загружает в ID новую аватарку пользователя. ID сохраняет её в Files вместо прежней,
+	 * а ответ применяется как уведомление: ссылка в artaid_accounts меняется сразу.
+	 *
+	 * @throws ArtaidSessionRequired ID не принял ключ пользователя
+	 * @throws ValidationException ID не принял картинку, пользователь не связан с ID или ID недоступен
+	 */
+	public function updateArtaidAvatar(UploadedFile $avatar, string $session): void
+	{
+		$this->sendToArtaid(
+			fn (ArtaidClient $client, string $artaidId) => $client->uploadAvatar($artaidId, $avatar, $session),
+			'Чтобы сменить фото, выйдите и войдите снова через ARTA SKYnet ID.',
+		);
+	}
+
+	/**
+	 * Запрос к ID от имени пользователя, в ответе которого { user }: свежие данные применяются к локальной копии.
+	 * Отказ в ключе пользователя — ArtaidSessionRequired, остальные ошибки ID — ValidationException.
+	 */
+	private function sendToArtaid(Closure $send, string $relogin): Response
 	{
 		$artaidId = $this->artaidId();
 		if (! $artaidId) {
@@ -308,34 +306,37 @@ trait hasArtaId
 		}
 
 		try {
-			$response = app(ArtaidClient::class)->createCompany($artaidId, Arr::only($attributes, ArtaidCompany::DETAILS));
+			$response = $send(app(ArtaidClient::class), $artaidId);
 		} catch (ConnectionException $exception) {
 			report($exception);
 			throw ValidationException::withMessages(['artaid' => 'ARTA SKYnet ID не отвечает. Попробуйте позже.']);
 		}
 
+		if ($response->status() === 403 && $response->json('reason') === ArtaidSessionRequired::REASON) {
+			$message = $response->json('message');
+			throw is_string($message) && $message !== '' ? new ArtaidSessionRequired($message) : new ArtaidSessionRequired();
+		}
 		if ($response->status() === 422) {
 			$errors = $response->json('errors');
 			throw ValidationException::withMessages(is_array($errors) && $errors ? $errors : ['artaid' => (string) $response->json('message')]);
 		}
 		if (in_array($response->status(), [403, 404], true)) {
 			$message = $response->status() === 403 ? $response->json('message') : null;
-			throw ValidationException::withMessages(['artaid' => is_string($message) && $message !== ''
-				? $message
-				: 'Чтобы добавить компанию, выйдите и войдите снова через ARTA SKYnet ID.']);
+			throw ValidationException::withMessages(['artaid' => is_string($message) && $message !== '' ? $message : $relogin]);
 		}
 
 		$remote = $response->json('user');
-		$companyId = $response->json('company.id');
-		if (! $response->successful() || ! ArtaidUserSync::valid($remote) || ! is_string($companyId)) {
-			report(new RuntimeException('ARTA SKYnet ID не создал компанию: HTTP '.$response->status()));
+		if (! $response->successful() || ! ArtaidUserSync::valid($remote)) {
+			report(new RuntimeException('ARTA SKYnet ID не выполнил запрос сайта: HTTP '.$response->status()));
 			throw ValidationException::withMessages(['artaid' => 'ARTA SKYnet ID не ответил. Попробуйте позже.']);
 		}
 
-		app(ArtaidUserSync::class)->update($remote, ArtaidUserSync::denial($remote['access'] ?? null));
+		// ID принял правку, значит, доступ открыт: ответ без access не должен отзывать вход.
+		$denial = array_key_exists('access', $remote) ? ArtaidUserSync::denial($remote['access']) : null;
+		app(ArtaidUserSync::class)->update($remote, $denial);
 		$this->unsetRelation('artaidAccount');
 
-		return ArtaidCompany::findOrFail($companyId);
+		return $response;
 	}
 
 	public static function registred(Closure $callback): void

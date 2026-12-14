@@ -7,11 +7,13 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Http\Response;
 use Illuminate\Routing\Controller;
 
 /**
- * Профиль и компании вошедшего пользователя для виджета ID на сайте. Виджет ходит сюда,
- * а сервер сайта — в ID с сервисным ключом: ключ не покидает сервер.
+ * Профиль и компании вошедшего пользователя для виджета ID на сайте. Виджет ходит сюда, а сервер сайта —
+ * в ID с сервисным ключом. Менять пользователя ID позволяет только вместе с ключом самого пользователя:
+ * его хранит виджет и присылает в заголовке X-Artaid-Session, а сайт передаёт дальше, не сохраняя.
  */
 class ArtaidAccountController extends Controller
 {
@@ -25,6 +27,7 @@ class ArtaidAccountController extends Controller
 	public function update(Request $request): JsonResponse
 	{
 		$user = $this->user($request);
+		$session = $this->session($request);
 		$editable = array_values(array_intersect(self::PROFILE_FIELDS, config('artaid.editable', [])));
 		$rules = [
 			'name' => ['required', 'string', 'max:255'],
@@ -36,13 +39,32 @@ class ArtaidAccountController extends Controller
 			'name.required' => 'Введите имя.',
 			'phone.regex' => 'Проверьте номер телефона.',
 		]);
+		$data = array_map(fn ($value) => is_string($value) && trim($value) !== '' ? trim($value) : null, $data);
 
-		$nameColumn = config('artaid.attributes.name');
-		foreach ($data as $field => $value) {
-			$value = is_string($value) ? trim($value) : $value;
-			$user->setAttribute($field === 'name' && $nameColumn ? $nameColumn : $field, $value === '' ? null : $value);
-		}
-		$user->save();
+		$user->updateArtaidProfile($data, $session);
+
+		return response()->json($this->account($user->fresh() ?? $user));
+	}
+
+	/**
+	 * Новая аватарка: картинка уходит в ID, в ответе — профиль со ссылкой на неё.
+	 * Правила те же, что в ID, чтобы ошибку увидеть до отправки.
+	 */
+	public function updateAvatar(Request $request): JsonResponse
+	{
+		$user = $this->user($request);
+		$session = $this->session($request);
+		$avatar = $request->validate([
+			'avatar' => ['required', 'image', 'mimes:jpeg,png,webp', 'max:2048', 'dimensions:max_width=2400,max_height=2400'],
+		], [
+			'avatar.required' => 'Выберите изображение.',
+			'avatar.image' => 'Загрузите изображение в формате JPEG, PNG или WebP.',
+			'avatar.mimes' => 'Загрузите изображение в формате JPEG, PNG или WebP.',
+			'avatar.max' => 'Изображение должно быть не больше 2 МБ.',
+			'avatar.dimensions' => 'Изображение должно быть не больше 2400 × 2400 пикселей.',
+		])['avatar'];
+
+		$user->updateArtaidAvatar($avatar, $session);
 
 		return response()->json($this->account($user->fresh() ?? $user));
 	}
@@ -50,12 +72,13 @@ class ArtaidAccountController extends Controller
 	public function storeCompany(Request $request): JsonResponse
 	{
 		$user = $this->user($request);
+		$session = $this->session($request);
 		$rules = array_fill_keys(ArtaidCompany::DETAILS, ['nullable', 'string', 'max:255']);
 		$rules['name'] = ['required', 'string', 'max:255'];
 		$rules['legal_address'] = ['nullable', 'string', 'max:1000'];
 		$data = $request->validate($rules, ['name.required' => 'Введите название компании.']);
 
-		$company = $user->createArtaidCompany(array_filter($data, fn ($value) => $value !== null && $value !== ''));
+		$company = $user->createArtaidCompany(array_filter($data, fn ($value) => $value !== null && $value !== ''), $session);
 
 		return response()->json([
 			'company' => $this->company($company),
@@ -92,6 +115,24 @@ class ArtaidAccountController extends Controller
 		return response()->json(['message' => 'Поиск по ИНН сейчас недоступен. Заполните реквизиты вручную.'], 503);
 	}
 
+	/**
+	 * Выход на сайте (ArtaId.logout()): ключ пользователя гаснет и в ID. Ответ 204 и без ключа,
+	 * и когда ID недоступен: браузер ключ уже стёр, а в ID он истечёт сам.
+	 */
+	public function closeSession(Request $request, ArtaidClient $client): Response
+	{
+		$session = $request->header(ArtaidClient::SESSION_HEADER);
+		if (is_string($session) && $session !== '') {
+			try {
+				$client->closeSession($session);
+			} catch (ConnectionException $exception) {
+				report($exception);
+			}
+		}
+
+		return response()->noContent();
+	}
+
 	/** Пользователь, связанный с ID; чисто локальной учётке профиль ID не принадлежит. */
 	private function user(Request $request): Model
 	{
@@ -102,6 +143,19 @@ class ArtaidAccountController extends Controller
 		return $user;
 	}
 
+	/**
+	 * Ключ пользователя из виджета. Без него ID правку не примет: виджет сразу спросит пароль.
+	 */
+	private function session(Request $request): string
+	{
+		$session = $request->header(ArtaidClient::SESSION_HEADER);
+		if (! is_string($session) || $session === '') {
+			throw new ArtaidSessionRequired();
+		}
+
+		return $session;
+	}
+
 	private function account(Model $user): array
 	{
 		$user->loadMissing('artaidAccount.companies');
@@ -110,12 +164,17 @@ class ArtaidAccountController extends Controller
 
 		return [
 			'user' => [
+				// UUID в ID: виджет просит новый ключ именно для этого аккаунта.
+				'id' => $user->artaidAccount->artaid_id,
 				'name' => $nameColumn ? $user->getAttribute($nameColumn) : $user->artaidAccount->name,
 				'last_name' => $user->artaidAccount->surname,
 				'middle_name' => $user->artaidAccount->patronymic,
 				'phone' => $user->artaidAccount->phone,
+				// Формат телефона в виджете: RU, US или null — международный ввод.
+				'region' => $user->artaidAccount->region,
 				'email' => $emailColumn ? $user->getAttribute($emailColumn) : null,
 				'avatar' => $user->artaidAccount->avatar,
+				'avatar_thumbhash' => $user->artaidAccount->avatar_thumbhash,
 			],
 			'editable' => array_values(array_intersect(self::PROFILE_FIELDS, config('artaid.editable', []))),
 			'companies' => $user->artaidAccount->companies
