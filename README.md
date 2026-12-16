@@ -2,41 +2,20 @@
 
 Sign-in through [ARTA SKYnet ID](https://id.artasky.net) for Laravel applications.
 
-The package:
-
-- registers a `POST /auth` route that exchanges a one-time code from ARTA SKYnet ID for the user's data;
-- creates or updates the local copy of the user and issues a Sanctum token with a limited lifetime
-  (and logs them into the session when the route runs with the `web` middleware);
-- registers a signed `POST /artaid/webhook` route: ID notifies the site when a user's access, roles or data
-  change, and the package updates the local copy and revokes tokens when access is closed;
-- links local users to ID accounts through its own `artaid_accounts` table, leaving `users` untouched;
-- forwards profile and company changes from the widget to ID together with the user's own key: the site
-  service key alone cannot change users.
-
 ## Requirements
 
 - PHP 8.1+
 - Laravel 9–12
 - Laravel Sanctum
-- A site registered in ARTA SKYnet ID (you need its **site ID** and **service key**)
 
 ## Installation
 
 ```bash
 composer require artaskynet/id
-```
-
-The service provider is discovered automatically.
-
-Run the package migrations:
-
-```bash
 php artisan migrate
 ```
 
 ## Configuration
-
-Add the site credentials to `.env`:
 
 ```dotenv
 ARTAID_URL=https://id.artasky.net
@@ -44,71 +23,28 @@ ARTAID_SITE_ID=your-site-uuid
 ARTAID_SERVICE_KEY=sk_...
 ```
 
-| Variable             | Default                  | Description                                                              |
-|----------------------|--------------------------|--------------------------------------------------------------------------|
-| `ARTAID_URL`         | `https://id.artasky.net` | ARTA SKYnet ID base URL.                                                 |
-| `ARTAID_SITE_ID`     | —                        | Site UUID from the site card in ID. Pass it to the frontend widget.      |
-| `ARTAID_SERVICE_KEY` | —                        | Site service key (`sk_…`). **Server-side only**, never expose it.        |
-| `ARTAID_ROUTE`       | `/auth`                  | Route the frontend posts the code to.                                    |
-| `ARTAID_GUARD`       | `web`                    | Guard used for the session sign-in when the request has a session.       |
-| `ARTAID_TOKEN_TTL`   | `43200` (30 days)        | Lifetime of issued tokens in minutes; empty for tokens that never expire. |
-| `ARTAID_ACCOUNT_ROUTE` | `/artaid/account`      | Prefix of the profile and company routes used by the widget; empty to turn them off. |
+| Variable               | Default                  | Description                                                  |
+|------------------------|--------------------------|--------------------------------------------------------------|
+| `ARTAID_URL`           | `https://id.artasky.net` | ARTA SKYnet ID base URL.                                     |
+| `ARTAID_SITE_ID`       | —                        | Site UUID.                                                   |
+| `ARTAID_SERVICE_KEY`   | —                        | Site service key. Server-side only.                          |
+| `ARTAID_ROUTE`         | `/auth`                  | Sign-in route.                                               |
+| `ARTAID_GUARD`         | `web`                    | Guard for the session sign-in.                               |
+| `ARTAID_TOKEN_TTL`     | `43200`                  | Token lifetime in minutes; empty for no expiry.              |
+| `ARTAID_ACCOUNT_ROUTE` | `/artaid/account`        | Prefix of the account routes; empty to turn them off.        |
 
-The service key is shown once when the site is added in ID. Issue a new one from the site card
-("Issue new key") or with `php artisan sites:key {site}` on the ID server.
-
-### Publishing the config
-
-To change field mapping, middleware or other options, publish the config file:
+Publish the config, the migration or both:
 
 ```bash
 php artisan vendor:publish --tag=artaid-config
-```
-
-This creates `config/artaid.php`. Options:
-
-- `route`, `middleware` — path and middleware of the sign-in route (`throttle:20,1` by default).
-- `guard` — guard for the session sign-in.
-- `token.name`, `token.ttl` — name and lifetime (minutes) of issued tokens. Expired tokens of the user
-  are deleted on every sign-in.
-- `webhook.route`, `webhook.middleware`, `webhook.tolerance` — the route for ID notifications, its middleware
-  and the allowed clock difference of the signature, in seconds. ID always posts to `{site url}/artaid/webhook`;
-  set `route` to `null` only to turn notifications off.
-- `attributes` — map of ID field => local `users` column. These columns are overwritten on every sign-in:
-  ID owns the account, the local row only mirrors it.
-
-  ```php
-  'attributes' => [
-      'email'       => 'email',
-      'name'        => 'name',
-      'is_admin'    => 'admin',
-  ],
-  ```
-
-  Every mapped column must exist in your `users` table. The `last_name`, `middle_name` and `phone` fields
-  are stored as `surname`, `patronymic` and `phone` in `artaid_accounts`. The name is also copied to
-  `artaid_accounts.name`, so that table holds every user field from ID.
-- `editable` — profile fields (`name`, `last_name`, `middle_name`, `phone`) the user may change from this site.
-  Email, password and roles can only be changed in ID.
-- `timeout` — HTTP timeout for requests to ID, in seconds.
-
-### Publishing the migration
-
-The migration runs from the package automatically. To customise it, publish it into your app:
-
-```bash
 php artisan vendor:publish --tag=artaid-migrations
-```
-
-To publish both the config and the migration at once:
-
-```bash
 php artisan vendor:publish --tag=artaid
 ```
 
-## Setting up the User model
+`config/artaid.php` options: `route`, `middleware`, `guard`, `token.name`, `token.ttl`, `webhook.route`,
+`webhook.middleware`, `webhook.tolerance`, `attributes` (ID field => `users` column), `editable`, `timeout`.
 
-Add the `hasArtaId` trait to the model set in `auth.providers.users.model`:
+## User model
 
 ```php
 use Artaskynet\Id\hasArtaId;
@@ -120,118 +56,9 @@ class User extends Authenticatable
 }
 ```
 
-The trait already includes `HasFactory`, `Notifiable` and Sanctum's `HasApiTokens`; remove them from your
-model's own `use` list to avoid conflicts.
+The trait includes `HasFactory`, `Notifiable` and `HasApiTokens`.
 
-The package sets attributes directly, so the mapped columns don't need to be in `$fillable`.
-Profile fields (`surname`/`last_name`, `patronymic`/`middle_name`, `phone`) obey `$fillable`/`$guarded`
-in `fill()`, `update()` and `create()` like regular attributes: list them in `$fillable` to allow mass assignment.
-
-## Sign-in flow
-
-The package does not depend on any frontend stack: it works with Blade, Livewire, Inertia, a separate SPA
-(React, Vue, …) or a mobile app. The frontend only needs two values and one HTTP request.
-
-1. The frontend opens the ARTA SKYnet ID sign-in form using `ARTAID_URL` and `ARTAID_SITE_ID`
-   (see [Passing settings to the frontend](#passing-settings-to-the-frontend)).
-2. After sign-in, ID redirects the user to the site's `/auth/{code}` page.
-3. The frontend posts the code to the package route:
-
-   ```http
-   POST /auth
-   Content-Type: application/json
-
-   { "hash": "<64-character code>" }
-   ```
-
-4. The package exchanges the code with ID, creates or updates the local user, issues a token and returns:
-
-   ```json
-   {
-       "user": { "id": 1, "email": "user@example.com", "...": "..." },
-       "token": "1|plain-text-sanctum-token"
-   }
-   ```
-
-Errors: `422` invalid code format, `403` the code was rejected by ID or the site denies sign-in
-(see [Denying sign-in locally](#denying-sign-in-locally)), `409` the email belongs to another linked user,
-`429` too many attempts, `503` ID is unreachable.
-
-Use whichever result fits your app:
-
-- **Session (Blade, Livewire, Inertia, same-domain SPA):** add the `web` middleware in the config. The user is
-  then logged into the `guard` (`web` by default) and the session ID is regenerated. Do not exclude the route
-  from CSRF verification: otherwise another site could sign a visitor into someone else's account.
-
-  ```php
-  'middleware' => ['web', 'throttle:20,1'],
-  ```
-
-  Without a session (the default) the package only issues the token.
-
-- **Token (separate SPA, mobile app, API clients):** store the returned Sanctum `token` and send it as
-  `Authorization: Bearer <token>`. The session is not needed, so the middleware can stay empty or be `['api']`.
-
-### Passing settings to the frontend
-
-`ARTAID_URL` and `ARTAID_SITE_ID` are public values, so any way of delivering them to the browser works.
-`ARTAID_SERVICE_KEY` must never be sent to the frontend.
-
-**Blade / Livewire** — render them into the page:
-
-```blade
-<script>
-    window.artaid = @json(['url' => config('artaid.url'), 'site_id' => config('artaid.site_id')]);
-</script>
-```
-
-**Inertia** — share them as props in `HandleInertiaRequests::share()`:
-
-```php
-'artaid' => [
-    'url'     => config('artaid.url'),
-    'site_id' => config('artaid.site_id'),
-],
-```
-
-**Separate SPA or mobile app** — either set them in the frontend's own build config, or expose them
-from a route in your app:
-
-```php
-Route::get('/artaid/config', fn () => [
-    'url'     => config('artaid.url'),
-    'site_id' => config('artaid.site_id'),
-]);
-```
-
-Example of sending the code from the `/auth/{code}` page in plain JavaScript:
-
-```js
-const code = location.pathname.split('/').pop();
-
-const response = await fetch('/auth', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ hash: code }),
-    credentials: 'include', // keep the session cookie (session mode)
-});
-
-const { user, token } = await response.json();
-```
-
-With the `web` middleware, also send the `X-XSRF-TOKEN` header (axios does this automatically).
-
-### Matching existing users
-
-On sign-in the user is looked up by the link in `artaid_accounts`. If there is none, an existing local user
-with the same email who is not yet linked to any ID account is linked. Otherwise a new user is created with
-a random password (local passwords are not used: sign-in only goes through ID).
-
-### Denying sign-in locally
-
-ID only issues codes to users who may sign in to sites. To apply the site's own rules (a local ban, a deleted
-account), override `artaidSignInDenial()` in the model: return a message to refuse sign-in with `403`, or `null`.
-By default soft-deleted users are refused.
+Optional override:
 
 ```php
 public function artaidSignInDenial(): ?string
@@ -240,148 +67,73 @@ public function artaidSignInDenial(): ?string
 }
 ```
 
-## Notifications from ID
+## Routes
 
-When an administrator changes a user in ID (enables or disables them, changes roles or email, adds or removes
-them as a site administrator), ID sends the current data to every site the user has signed in to:
+### `POST /auth`
 
-```http
-POST {site url}/artaid/webhook
-X-Artaid-Signature: t=1765440000,v1=<hex>
-Content-Type: application/json
-
-{ "event": "user.updated", "user": { "id": "…", "email": "…", "is_admin": false, "roles": [], "version": 1765440000123456,
-  "access": { "allowed": false, "reason": "…" }, "…": "…" } }
+```json
+{ "hash": "<64-character code>" }
 ```
 
-The package checks the signature: HMAC-SHA256 of `"{t}.{body}"` with the SHA-256 of `ARTAID_SERVICE_KEY` as the
-key, and `t` no further than `webhook.tolerance` seconds from now. A notification older than the data the site
-already has (by `version`) is skipped. Users who never signed in to the site are ignored.
+Response:
 
-Then the package:
+```json
+{ "user": { "id": 1, "email": "user@example.com" }, "token": "1|..." }
+```
 
-- overwrites the mapped columns (`email`, `name`, `admin`, …), roles, avatar and profile fields, as on sign-in;
-- when access is closed: stores the reason (`$user->artaidDenial()`), deletes all Sanctum tokens of the user
-  and fires the `revoked` event. Sessions are up to the site: end them in the event handler if you use them.
-  The next successful sign-in clears the reason.
+Errors: `422`, `403`, `409`, `429`, `503`.
 
-The route has no `web` middleware: the request comes from the ID server, not a browser. If the site's backend is
-not served at the site URL registered in ID, proxy `/artaid/webhook` to it.
+### `POST /artaid/webhook`
 
-## Companies
+Called by ARTA SKYnet ID.
 
-ID sends the companies a user owns or works in with the user's data: on sign-in and in every notification
-(ID also notifies the sites of a company's people when the company or its staff change). An owner gets their own
-companies in any review status; an employee gets only approved ones. The package keeps them in two tables of its own:
+### Account (`auth:sanctum`, header `X-Artaid-Session`)
 
-- `artaid_companies` — one row per company, keyed by its UUID in ID: `name`, `legal_form`, `logo`, `owner_artaid_id`,
-  `status` (`pending`, `approved`, `rejected`) with `rejection_reason`, and the details: `website`, `phone`, `inn`,
-  `kpp`, `ogrn`, `legal_address`, `bank_name`, `bik`, `bank_account`, `correspondent_account`;
-- `artaid_company_members` — which linked account is in which company, with `role` (`owner`, `admin`, `employee`)
-  and `position` (its name in ID, null for the owner).
+| Route                                       | Description                    |
+|---------------------------------------------|--------------------------------|
+| `GET /artaid/account`                       | `{ user, editable, companies }` |
+| `PATCH /artaid/account`                     | Update `name`, `last_name`, `middle_name`, `phone` |
+| `POST /artaid/account/avatar`               | Multipart `avatar` (JPEG, PNG, WebP, up to 2 MB) |
+| `POST /artaid/account/companies`            | Create a company; `201 { company, user, editable, companies }` |
+| `GET /artaid/account/companies/lookup?inn=` | Company details by INN         |
+| `DELETE /artaid/account/session`            | Sign out; `204`                |
 
-A user's list is replaced as a whole on every sync, so someone who left a company drops out of it on the next
-notification. Only users who have signed in to the site are there: the site knows no one else.
+`403 { reason: "session" }` — the user key is missing or expired.
+
+## Methods
 
 ```php
-$user->artaidCompanyIds();                                  // UUIDs of the user's companies
-$user->artaidAccount->companies;                            // ArtaidCompany models, with pivot->role and pivot->position
-User::inArtaidCompanies($user->artaidCompanyIds())->get();  // everyone on the site from the same companies
+$user->artaidId();                          // ID account UUID or null
+$user->artaidAccount;                       // ArtaidAccount model
+$user->artaidDenial();                      // reason access was closed, or null
+$user->artaidAvatar();                      // avatar URL or null
+$user->artaidAvatarThumbhash();             // base64 ThumbHash or null
+$user->artaidCompanyIds();                  // company UUIDs
+$user->artaidAccount->companies;            // ArtaidCompany models (pivot: role, position)
+$user->isAdmin();
+
+$user->updateArtaidProfile(array $fields, string $session);
+$user->updateArtaidAvatar($file, string $session);
+$user->createArtaidCompany(array $details, string $session);
+
+User::whereArtaidId($uuid)->first();
+User::inArtaidCompanies($ids)->get();
 ```
-
-### Profile and companies in the widget
-
-The widget shows a signed-in user their ID profile and a form for a new company (`ArtaId.profile()` and
-`ArtaId.company()` in `id.artasky.net.form`). It talks to the site; the package registers these routes under
-`artaid.account.route` with `auth:sanctum`, and the site forwards the requests to ID with its service key.
-
-Changing a user needs one more key. On sign-in ID gives the widget a key of that user for this site (`us_…`);
-the widget keeps it encrypted in the browser and sends it with every request as `X-Artaid-Session`. The site
-passes it on to ID and never stores it. Without it, or with an expired or revoked key, ID refuses the change and
-the site answers `403 { reason: "session" }`: the widget asks for the ID password, gets a new key and retries.
-The key lives 30 days and is revoked earlier when the user changes the password, signs out on the site
-(`ArtaId.logout()`) or signs out of the site in the ID cabinet.
-
-| Route                                       | Does                                                                    |
-|---------------------------------------------|-------------------------------------------------------------------------|
-| `GET /artaid/account`                       | `{ user, editable, companies }` for the widget; no user key needed. `user.region` is the ID region code (`RU`, `US`…): the widget masks the phone by it, `null` means international input |
-| `PATCH /artaid/account`                     | `updateArtaidProfile()`: `name`, `last_name`, `middle_name`, `phone` (only `artaid.editable` ones) |
-| `POST /artaid/account/avatar`               | `updateArtaidAvatar()`: multipart `avatar` (JPEG, PNG or WebP, up to 2 MB and 2400 px) |
-| `POST /artaid/account/companies`            | `createArtaidCompany()`; 201 with `company` and the fresh account       |
-| `GET /artaid/account/companies/lookup?inn=` | Company details by INN from ID: 404 not found, 503 lookup unavailable  |
-| `DELETE /artaid/account/session`            | Sign-out on the site: the user key stops working in ID; always 204      |
-
-ID's answer is applied to the local copy at once, and the other sites of the user get it as a notification.
-A company added this way comes back with `status = pending` until an ID administrator reviews it.
-
-Your own forms can do the same with the key the widget sends (`ArtaidSessionRequired` renders the 403 answer):
-
-```php
-$session = (string) $request->header(ArtaidClient::SESSION_HEADER);
-$user->updateArtaidProfile(['phone' => '+7 900 000-00-00'], $session);
-$company = $user->createArtaidCompany($request->only(ArtaidCompany::DETAILS), $session);
-```
-
-### Refreshing users from ID
-
-Data arrives on sign-in and with notifications. To fetch it for users who have not signed in since the package
-was updated (for example, to fill in their companies), run:
-
-```bash
-php artisan artaid:refresh             # every linked user
-php artisan artaid:refresh --user=12   # only these local users
-```
-
-The command asks ID for each user (`GET /api/v1/sso/users/{id}` with the site key) and applies the answer as a
-notification would, closed access included.
 
 ## Events
 
-Model events are fired after the transaction commits:
-
 ```php
-// In AppServiceProvider::boot() or the model's booted()
-User::registred(function (User $user) {
-    // first sign-in: a local user was created
-});
-
-User::authorized(function (User $user) {
-    // sign-in of an existing user
-});
-
-User::revoked(function (User $user) {
-    // ID closed access: tokens are already deleted, $user->artaidDenial() holds the reason
-});
-
-User::synced(function (User $user) {
-    // data from ID was applied: on sign-in (before registred/authorized), by a notification or artaid:refresh;
-    // companies are already up to date
-});
+User::registred(fn (User $user) => ...);  // first sign-in
+User::authorized(fn (User $user) => ...); // sign-in of an existing user
+User::revoked(fn (User $user) => ...);    // access closed in ID
+User::synced(fn (User $user) => ...);     // data from ID applied
 ```
 
-## Fields owned by ID
+## Commands
 
-On a user linked to ID, the `artaid.attributes` columns (email, name, admin) and the profile fields
-(`surname`/`last_name`, `patronymic`/`middle_name`, `phone`) are read-only locally: writing them throws a
-`LogicException`. They change in ID (the widget, `updateArtaidProfile()` or the ID cabinet) and arrive with the
-answer, sign-ins and notifications. Read them as usual: `$user->surname`, `$user->patronymic`, `$user->phone`.
-Add these names to `$appends` if they should be serialized and the local table has no such columns.
-
-Users who never signed in through ID keep their old `users` columns and can be edited as before.
-
-## Helpers
-
-```php
-$user->artaidId();                          // ID account UUID, or null for a local-only user
-$user->artaidAccount;                       // ArtaidAccount model (artaid_id, roles, avatar, avatar_thumbhash, denied_reason, synced_at)
-$user->artaidDenial();                      // why ID closed access, or null
-$user->artaidAccount?->roles;               // user's roles in ID at the last sign-in
-$user->artaidAvatar();                      // absolute http(s) URL of the ID avatar at the last sign-in, or null
-$user->artaidAvatarThumbhash();             // base64 ThumbHash of that avatar for a blurred placeholder, or null
-User::whereArtaidId($uuid)->first();        // find a user by ID account UUID
-$user->artaidCompanyIds();                  // UUIDs of the ID companies the user owns or works in
-User::inArtaidCompanies($ids);              // scope: users of these companies
-$user->isAdmin();                           // value of the `admin` column
+```bash
+php artisan artaid:refresh
+php artisan artaid:refresh --user=12
 ```
 
 ## License
