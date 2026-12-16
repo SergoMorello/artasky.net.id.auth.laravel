@@ -1,7 +1,7 @@
 {
     "name": "artaskynet/id",
     "description": "Sign-in through ARTA SKYnet ID for Laravel applications.",
-    "version": "0.3.1",
+    "version": "0.3.2",
     "keywords": [
         "auth",
         "laravel",
